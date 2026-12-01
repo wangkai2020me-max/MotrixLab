@@ -21,7 +21,8 @@ def test_sync_train_closes_tensorboard_writer_when_training_fails(tmp_path, monk
 
     def fail_after_logging(self, agent, env, training_log, **kwargs):
         training_log.advance(env_steps=1)
-        training_log.scalars({"train/qf_loss": 1.0})  # opens TensorBoard
+        training_log.record({"train/qf_loss": 1.0})
+        training_log.flush(force=True)  # opens TensorBoard
         raise RuntimeError("training failed")
 
     monkeypatch.setattr(Trainer, "_run_loop", fail_after_logging)

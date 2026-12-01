@@ -43,8 +43,8 @@ def test_scalars_reach_tensorboard_and_live_from_one_call(tmp_path, tensorboard)
     log = TrainingLogger(tmp_path, live)
 
     log.advance(iterations=7, env_steps=56)
-    log.scalars(
-        {"rollout/mean_return": math.nan, "train/qf_loss": 0.5},
+    log.record({"rollout/mean_return": math.nan, "train/qf_loss": 0.5})
+    log.flush(
         live_extra=lambda: {"sys/cpu_percent": 12.0},
         placeholders=("rollout/mean_return",),
     )
@@ -71,7 +71,8 @@ def test_close_closes_tensorboard_once_and_never_raises(tmp_path, tensorboard):
     _, writer = tensorboard
     writer.close.side_effect = OSError("disk gone")
     log = TrainingLogger(tmp_path, _Live())
-    log.scalars({"a": 1.0})
+    log.record({"a": 1.0})
+    log.flush(force=True)
 
     log.close()
     log.close()
@@ -84,9 +85,11 @@ def test_live_still_gets_scalars_without_tensorboard(tmp_path, monkeypatch):
     live = _Live()
     log = TrainingLogger(tmp_path, live)
 
-    log.scalars({"a": 1.0})
+    log.record({"a": 1.0})
+    log.flush(force=True)
     log.advance(env_steps=2)
-    log.scalars({"a": 2.0})
+    log.record({"a": 2.0})
+    log.flush()
 
     assert [sent[1] for sent in live.sent] == [{"a": 1.0}, {"a": 2.0}]
 
@@ -95,7 +98,8 @@ def test_disabled_live_writes_tensorboard_only(tmp_path, tensorboard):
     _, writer = tensorboard
     log = TrainingLogger(tmp_path, MetricsLogger.disabled())
 
-    log.scalars({"a": 1.0}, live_extra=Mock(side_effect=AssertionError("sampled for live")))
+    log.record({"a": 1.0})
+    log.flush(force=True, live_extra=Mock(side_effect=AssertionError("sampled for live")))
     log.event("run_started", iteration=0)
 
     writer.add_scalar.assert_called_once_with("a", 1.0, 0)
@@ -107,7 +111,7 @@ def output(monkeypatch):
     calls = []
     monkeypatch.setattr(
         TrainingLogger,
-        "scalars",
+        "_emit",
         lambda self, values, **kw: calls.append((values, self.iteration, {"env_steps": self.env_steps})),
     )
     return TrainingLogger("unused", MetricsLogger.disabled()), calls
@@ -116,21 +120,21 @@ def output(monkeypatch):
 def test_means_weight_samples_not_calls_and_last_uses_newest(output) -> None:
     _, calls = output
     window = TrainingLogger("unused", MetricsLogger.disabled(), interval=3, reductions={"reward": "mean"})
-    window.record("reward", [1.0])
-    window.record("loss", 10.0)
+    window.record({"reward": [1.0]})
+    window.record({"loss": 10.0})
     window.advance(iterations=1 - window.iteration, env_steps=4 - window.env_steps)
     window.flush()
     assert not calls
-    window.record("reward", [3.0, 5.0])
-    window.record("loss", [20.0, 30.0])
+    window.record({"reward": [3.0, 5.0]})
+    window.record({"loss": [20.0, 30.0]})
     window.advance(iterations=3 - window.iteration, env_steps=12 - window.env_steps)
     window.flush()
     assert calls == [({"reward": 3.0, "loss": 30.0}, 3, {"env_steps": 12})]
     window.advance(iterations=3 - window.iteration, env_steps=12 - window.env_steps)
     window.flush(force=True)
     assert len(calls) == 1  # no duplicate empty window
-    window.record("loss", 2.0)
-    window.record("reward", [])
+    window.record({"loss": 2.0})
+    window.record({"reward": []})
     window.advance(iterations=6 - window.iteration, env_steps=24 - window.env_steps)
     window.flush()
     assert calls[-1][0] == {"loss": 2.0}  # old/empty keys are not repeated
@@ -139,7 +143,7 @@ def test_means_weight_samples_not_calls_and_last_uses_newest(output) -> None:
 def test_force_flushes_unaligned_resume_step(output) -> None:
     _, calls = output
     window = TrainingLogger("unused", MetricsLogger.disabled(), interval=4, initial_iteration=100)
-    window.record("x", 1.0)
+    window.record({"x": 1.0})
     window.advance(iterations=101 - window.iteration, env_steps=404 - window.env_steps)
     window.flush()
     assert not calls
@@ -152,7 +156,7 @@ def test_force_flushes_unaligned_resume_step(output) -> None:
 def test_nonpositive_interval_outputs_each_step(output, interval) -> None:
     _, calls = output
     window = TrainingLogger("unused", MetricsLogger.disabled(), interval=interval)
-    window.record("x", 1.0)
+    window.record({"x": 1.0})
     window.advance(iterations=1 - window.iteration, env_steps=4 - window.env_steps)
     window.flush()
     assert len(calls) == 1
@@ -163,7 +167,7 @@ def test_reductions_are_copied_and_validated_at_construction(output) -> None:
     reductions = {"x": "mean"}
     window = TrainingLogger("unused", MetricsLogger.disabled(), interval=1, reductions=reductions)
     reductions["x"] = "last"
-    window.record("x", [2.0, 4.0])
+    window.record({"x": [2.0, 4.0]})
     window.advance(iterations=1 - window.iteration, env_steps=1 - window.env_steps)
     window.flush()
     assert calls[0][0] == {"x": 3.0}
@@ -174,36 +178,34 @@ def test_reductions_are_copied_and_validated_at_construction(output) -> None:
 def test_failed_output_retains_window(output, monkeypatch) -> None:
     _, calls = output
     window = TrainingLogger("unused", MetricsLogger.disabled(), interval=1, default_reduction="mean")
-    window.record("x", 2.0)
-    original = TrainingLogger.scalars
+    window.record({"x": 2.0})
+    original = TrainingLogger._emit
 
-    def fail(self, values):
+    def fail(self, values, **kwargs):
         raise RuntimeError("sink failed")
 
-    monkeypatch.setattr(TrainingLogger, "scalars", fail)
+    monkeypatch.setattr(TrainingLogger, "_emit", fail)
     with pytest.raises(RuntimeError, match="sink failed"):
         window.advance(iterations=1 - window.iteration, env_steps=1 - window.env_steps)
         window.flush()
-    monkeypatch.setattr(TrainingLogger, "scalars", original)
+    monkeypatch.setattr(TrainingLogger, "_emit", original)
     window.advance(iterations=1 - window.iteration, env_steps=1 - window.env_steps)
     window.flush()
     assert calls[0][0] == {"x": 2.0}
 
 
-def test_immediate_scalars_and_events_do_not_consume_buffered_window(tmp_path, tensorboard):
+def test_events_do_not_consume_or_flush_buffered_window(tmp_path, tensorboard):
     _, writer = tensorboard
     live = _Live()
     log = TrainingLogger(tmp_path, live, interval=10, reductions={"mean": "mean"})
-    log.record("mean", [2.0, 4.0])
+    log.record({"mean": [2.0, 4.0], "loss": 1.0})
     log.advance(iterations=3, env_steps=12)
-    log.scalars({"instant": 9.0})
-    log.event("checkpoint_saved", iteration=3)
-    log.advance(iterations=3 - log.iteration, env_steps=12 - log.env_steps)
+    log.event("checkpoint_saved")
     log.flush()
-    assert len(live.sent) == 2
-    log.advance(iterations=10 - log.iteration, env_steps=40 - log.env_steps)
+    assert live.sent == [("event", "checkpoint_saved", 3, {})]
+    log.advance(iterations=7, env_steps=28)
     log.flush()
-    assert live.sent[-1] == ("scalars", {"mean": 3.0}, 10, 40)
+    assert live.sent[-1] == ("scalars", {"mean": 3.0, "loss": 1.0}, 10, 40)
     assert writer.add_scalar.call_count == 2
 
 
@@ -211,7 +213,7 @@ def test_record_and_close_never_implicitly_output_pending_samples(tmp_path, tens
     factory, _ = tensorboard
     live = _Live()
     log = TrainingLogger(tmp_path, live)
-    log.record("loss", 2.0)
+    log.record({"loss": 2.0})
     log.close()
     factory.assert_not_called()
     assert live.sent == []
@@ -224,7 +226,8 @@ def test_progress_baseline_zero_delta_and_historical_events(tmp_path, tensorboar
     log.event("current")
     log.advance(iterations=3, env_steps=24)
     log.event("historical", iteration=99)
-    log.scalars({"x": 1.0})
+    log.record({"x": 1.0})
+    log.flush(force=True)
     assert live.sent == [
         ("event", "current", 100, {}),
         ("event", "historical", 99, {}),

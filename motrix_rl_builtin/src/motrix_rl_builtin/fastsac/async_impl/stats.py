@@ -408,8 +408,9 @@ def log_training_stats(training_log: TrainingLogger, sample: AsyncTrainingStats)
         training_log.event("warmup_done")
     if sample.log_record is not None:
         record = sample.log_record
-        training_log.scalars(
-            record.values,
+        training_log.record(record.values)
+        training_log.flush(
+            force=True,
             live_extra=lambda: system_scalars(sample.system),
             placeholders=record.placeholders,
         )

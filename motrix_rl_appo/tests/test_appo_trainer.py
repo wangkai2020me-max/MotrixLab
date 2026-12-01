@@ -121,10 +121,11 @@ def test_real_cartpole_spawn_resume_and_deterministic_play(tmp_path, monkeypatch
     forced_updates = []
     refresh = trainer_module.AppoConsole.refresh
 
-    def capture_refresh(self, *, iteration: int, env_steps: int, force: bool = False) -> None:
+    def capture_refresh(self, *, force: bool = False) -> None:
         if force:
-            forced_updates.append((iteration, env_steps))
-        refresh(self, iteration=iteration, env_steps=env_steps, force=force)
+            snapshot = self.state.snapshot()
+            forced_updates.append((snapshot.iteration, snapshot.env_steps))
+        refresh(self, force=force)
 
     monkeypatch.setattr(trainer_module.AppoConsole, "refresh", capture_refresh)
     cfg = AppoCfg(

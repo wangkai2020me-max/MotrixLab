@@ -121,9 +121,11 @@ APPO 增加一个小型的显示状态组件，建议放在实现包的 `console
 
 ### 3.2 日志窗口完全独立
 
-APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(key, value)` 只记录数值，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。创建时 initial_iteration/initial_env_steps 定义恢复基线；`advance(iterations=1, env_steps=...)` 只累加非负增量，不自动输出。同一轮所有输出共享只读 iteration/env_steps 上下文；异步父进程按真实观测减当前 logger 计数推进，重复 poll 的增量为零。`flush(force=False)` 按内部 iteration 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。`scalars()` 立即按当前进度分发已聚合 payload，不改变 host 窗口或其节拍；event 默认当前 iteration，也可显式覆盖历史事件 iteration（例如延迟到达的 checkpoint 通知）。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
+APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(metrics)` 统一接收 mapping，标量为单个样本、iterable 为多个样本，不提供单 key 重载或 record_many；只累积、不输出，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。创建时 initial_iteration/initial_env_steps 定义恢复基线；`advance(iterations=1, env_steps=...)` 只累加非负增量，不自动输出。同一轮所有输出共享只读 iteration/env_steps 上下文；异步父进程按真实观测减当前 logger 计数推进，重复 poll 的增量为零。`flush(force=False)` 按内部 iteration 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。后端 `_emit()` 为私有实现，所有标量都通过 record/flush。FastSAC 已聚合 payload 使用默认 last 记录，在已有输出边界 force flush，避免重复聚合和双重节流；live_extra/placeholders 保持为 flush 的本次后端分发选项，不进入窗口。event 默认当前 iteration，也可显式覆盖历史事件 iteration（例如延迟到达的 checkpoint 通知）。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
 
-APPO 仅保留无状态 key/value 映射：episode 样本用 mean，其余标量用 last；trainer 传 update_count 作为 step，最终迭代 force flush。保留现有 tags、step、env_steps 与窗口清空语义。显示窗口独立，不能 drain 或 clear 日志窗口。其他 provider 的现有 scalars 入口不强制迁移。
+APPO 通过 AppoObservation → AppoMetricsState 一次登记观测，console 与日志读取同一最近100完成回合和最新 learner/env/diagnostics 快照。episode/recent_return_mean、episode/recent_length_mean 是最近回合均值（不足100按实际数，未完成回合不纳入），episode/completed 是本次调用累计完成数；删除旧 Train/mean_* 区间均值语义。train/*、env/*、collector/weight_lag、collector/queue_depth 两端覆盖和命名一致，不再显示侧过滤 learner 白名单。
+
+统一 timing/* 秒值映射定义 rollout、ingest、optimize、weight_publish、update、processing；update 包含 optimize 与 publish 的完整实测范围，processing=ingest+update。日志与显示均求各自输出窗口内均值，console 仅转毫秒并渲染树（processing 的 children 为 ingest/update，update 的 children 为 optimize/publish）。两个窗口不互相清空，窗口边界不同时数值可不同但定义相同。logger 对 latest/recent snapshot 采用 last，只有 timing keys 采用 mean，不对 recent mean 再求均值。最终迭代强制输出。使用 TrainingLogger 的 provider 同步迁移至单一 mapping record/flush 入口，不保留公开即时输出兼容方法。
 
 异步轮询可能跳过 step 的整数倍。通用 `IterationLogSchedule` 从 initial_iteration 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。TrainingLogger 的 host 窗口复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
 
@@ -141,7 +143,7 @@ FastSAC sync 的 step 统一为完成采集批次数，env_steps=step*num_envs�
 
 `CollectorStatsTracker` 构造时绑定 collector_id、num_envs/device 与最近回合窗口长度；record_step 接收原始 rewards、显式 episode_done、reward_terms 和环境 metrics，统一维护逐环境 return/length、完成回合窗口及报告窗口。完成行向量化导出后清零；reset(env_ids) 只丢弃指定未完成轨迹，不改变累计完成数/最近窗口，不 reset 环境、不 bootstrap、不读取具体 env。snapshot 不清逐环境未完成轨迹。FastSAC 负责从结果中提取 terminated|truncated 和原始 reward，再提交观测。
 
-启用 `collect_episode_deltas=True` 后，tracker 独立积累完成回合原始样本，`take_episodes()` 消费一次；snapshot/reset 均不消费此增量。APPO 使用增量构造 chunk sideband，保持日志区间按 episode 加权均值；环境 metrics 仍在 chunk 末尾归约一次，避免额外逐步设备同步。默认快照模式不保存无限增长的增量历史。
+启用 `collect_episode_deltas=True` 后，tracker 独立积累完成回合原始样本，`take_episodes()` 消费一次；snapshot/reset 均不消费此增量。APPO 使用增量构造 chunk sideband，在父进程共享状态维护最近100完成回合；环境 metrics 仍在 chunk 末尾归约一次，避免额外逐步设备同步。默认快照模式不保存无限增长的增量历史。
 
 FastSAC 保留等权 collector 均值、episodes 求和、policy_lag 取最大值的现有策略；policy_lag 位于 diagnostics，不成为 core 的算法专属字段。日志边界将缺失均值转换为 NaN 占位以保留 TensorBoard tags/live placeholders 语义；面板直接接收 None。快照重复读取不得重复累积 episode 或进入增量 mean 日志窗口。
 

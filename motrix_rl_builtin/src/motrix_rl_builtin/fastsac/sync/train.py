@@ -350,8 +350,9 @@ class Trainer(TrainerBase):
                     }
                     if sps is not None:
                         scalars["perf/env_steps_per_s"] = sps
-                    training_log.scalars(
-                        scalars,
+                    training_log.record(scalars)
+                    training_log.flush(
+                        force=True,
                         live_extra=lambda: system_scalars(system),
                         placeholders=() if episode_stats.episodes else ROLLOUT_MEANS,
                     )

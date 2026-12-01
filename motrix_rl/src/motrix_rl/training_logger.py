@@ -36,7 +36,7 @@ class TrainingLogger:
     """Writes a trainer's scalars to TensorBoard and sends them, with its events, to live metrics.
 
     The TensorBoard writer under ``log_dir`` is opened on the first
-    :meth:`scalars` call, so a run that fails before logging anything leaves no
+    :meth:`flush` call, so a run that fails before logging anything leaves no
     event file. TensorBoard is optional: when it cannot be opened, scalars still
     go live. The live :class:`MetricsLogger` belongs to the control plane, which
     reports the run state and closes it; :meth:`close` closes only TensorBoard.
@@ -86,40 +86,48 @@ class TrainingLogger:
         self._iteration += iterations
         self._env_steps += env_steps
 
-    def record(self, key: str, value: float | Iterable[float]) -> None:
+    def record(self, metrics: Mapping[str, float | Iterable[float]]) -> None:
         """Accumulate host samples with construction-time mean/last policy.
 
         Mean weights individual samples, not per-call means. Empty iterables
         add nothing; keys absent from reductions use default_reduction.
         """
-        reduction = self._reductions.get(key, self._default_reduction)
-        metric = self._metrics.get(key)
-        samples = (value,) if isinstance(value, (int, float)) else value
-        for sample in samples:
-            if metric is None:
-                metric = _Metric()
-                self._metrics[key] = metric
-            if reduction == "mean":
-                metric.value += sample
-                metric.count += 1
-            else:
-                metric.value = sample
-                metric.count = 1
+        for key, value in metrics.items():
+            reduction = self._reductions.get(key, self._default_reduction)
+            metric = self._metrics.get(key)
+            samples = (value,) if isinstance(value, (int, float)) else value
+            for sample in samples:
+                if metric is None:
+                    metric = _Metric()
+                    self._metrics[key] = metric
+                if reduction == "mean":
+                    metric.value += sample
+                    metric.count += 1
+                else:
+                    metric.value = sample
+                    metric.count = 1
 
-    def flush(self, *, force: bool = False) -> None:
+    def flush(
+        self,
+        *,
+        force: bool = False,
+        live_extra: Callable[[], Mapping[str, float]] | None = None,
+        placeholders: Collection[str] = (),
+    ) -> None:
         """Emit buffered host metrics on boundary crossings or force.
 
         Success clears samples and advances cadence; failure retains them.
-        Already-aggregated scalars/event calls bypass this window entirely.
+        Events bypass the metric window. live_extra/placeholders apply only to
+        this output's backend dispatch; they never enter aggregation state.
         """
         if not self._metrics or (not force and not self._schedule.due(self._iteration)):
             return
         values = {key: metric.value / metric.count for key, metric in self._metrics.items()}
-        self.scalars(values)
+        self._emit(values, live_extra=live_extra, placeholders=placeholders)
         self._metrics.clear()
         self._schedule.mark_logged(self._iteration)
 
-    def scalars(
+    def _emit(
         self,
         values: Mapping[str, float],
         *,

@@ -40,7 +40,8 @@ from motrix_rl_appo.config import AppoCfg
 from motrix_rl_appo.console import AppoConsole
 from motrix_rl_appo.history import ChunkHistory
 from motrix_rl_appo.learner import APPOLearner
-from motrix_rl_appo.metrics_log import StageTimings, record_chunk_metrics
+from motrix_rl_appo.metrics import TIMING_KEYS, AppoMetricsState, AppoObservation, StageTimings
+from motrix_rl_appo.metrics_log import record_metrics
 from motrix_rl_appo.networks import build_actor
 from motrix_rl_appo.transport import (
     CollectorConnection,
@@ -158,7 +159,6 @@ class AppoTrainer(TrainerBase):
         np.random.seed(seed)
         torch.manual_seed(seed)
         ctx = mp.get_context("spawn")
-        started = time.monotonic()
         with ExitStack() as resources:
             panel = TrainingPanelSession.open(title=f"{context.env_name}/motrix.appo", screen=True)
             resources.callback(panel.close)
@@ -170,7 +170,7 @@ class AppoTrainer(TrainerBase):
                 interval=context.logging.interval,
                 initial_iteration=checkpoint["iteration"] if checkpoint else 0,
                 initial_env_steps=checkpoint["learner"]["global_step"] if checkpoint else 0,
-                reductions={"Train/mean_reward": "mean", "Train/mean_episode_length": "mean"},
+                reductions=dict.fromkeys(TIMING_KEYS, "mean"),
             )
             resources.callback(training_log.close)
             stop = ctx.Event()
@@ -260,12 +260,11 @@ class AppoTrainer(TrainerBase):
                     ring_connection = ring
                 history = ChunkHistory(dims.obs_history, dims.critic_history, dims.critic_uses_policy)
                 startup_rx.send(CollectorConnection(ring_connection, weights, sender.params, str(chunk_device)))
-                console = AppoConsole(
-                    panel,
+                metrics_state = AppoMetricsState(
                     initial_iteration=learner.update_count,
                     initial_env_steps=learner.global_step,
-                    total_iterations=cfg.max_iterations,
                 )
+                console = AppoConsole(panel, metrics_state, total_iterations=cfg.max_iterations)
                 last_received = time.monotonic()
                 boot.start()
                 boot.message("waiting for first rollout chunk")
@@ -276,7 +275,7 @@ class AppoTrainer(TrainerBase):
                         if time.monotonic() - last_received > cfg.worker_timeout:
                             raise TimeoutError(f"No APPO collector chunk for {cfg.worker_timeout}s")
                         if training_started:
-                            console.refresh(iteration=learner.update_count, env_steps=learner.global_step)
+                            console.refresh()
                         else:
                             boot.refresh()
                         stop.wait(0.001)
@@ -302,33 +301,29 @@ class AppoTrainer(TrainerBase):
                     # Wall-clock boundaries only; publication owns its required CUDA completion.
                     update_s = time.monotonic() - update_started
                     training_started = True
-                    console.record(
-                        record, metrics, ingest_s=ingest_s, optimize_s=optimize_s, publish_s=weight_publish_s
-                    )
-                    console.refresh(
+                    observation = AppoObservation(
                         iteration=learner.update_count,
                         env_steps=learner.global_step,
+                        learner_metrics=metrics,
+                        collector=record,
+                        timings=StageTimings(ingest_s, optimize_s, weight_publish_s, update_s),
+                        queue_depth=ring.size(),
                     )
+                    metrics_state.observe(observation)
+                    console.record(observation)
+                    console.refresh()
                     training_log.advance(
                         iterations=learner.update_count - training_log.iteration,
                         env_steps=learner.global_step - training_log.env_steps,
                     )
-                    record_chunk_metrics(
-                        training_log,
-                        metrics,
-                        record,
-                        StageTimings(ingest_s, optimize_s, weight_publish_s, update_s),
-                        env_steps=learner.global_step,
-                        queue_depth=ring.size(),
-                        wall_s=time.monotonic() - started,
-                    )
+                    record_metrics(training_log, metrics_state.snapshot(), observation)
                     iteration = learner.update_count
                     training_log.flush(force=iteration == cfg.max_iterations)
                     if context.checkpoint.interval > 0 and iteration % context.checkpoint.interval == 0:
                         path = context.checkpoint_dir / f"checkpoint_{iteration}.pt"
                         self._save(learner, seed, path)
                         panel.checkpoint(str(path))
-                console.refresh(iteration=learner.update_count, env_steps=learner.global_step, force=True)
+                console.refresh(force=True)
                 final_path = checkpoints.final_checkpoint_path(context.checkpoint_format, context.run_dir)
                 self._save(learner, seed, final_path)
                 panel.checkpoint(str(final_path))

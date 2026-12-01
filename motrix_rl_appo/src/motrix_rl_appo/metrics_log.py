@@ -1,52 +1,12 @@
 # Copyright Motphys Technology Co., Ltd. 2025, 2026
 # SPDX-License-Identifier: Apache-2.0
 
-"""APPO-specific metric names and source mapping; aggregation belongs to core."""
-
-from collections.abc import Mapping
-from dataclasses import dataclass
+"""Thin APPO adapter: canonical latest scalars and output-window timing means."""
 
 from motrix_rl.training_logger import TrainingLogger
-from motrix_rl_appo.collector import CollectorMetrics
+from motrix_rl_appo.metrics import AppoMetricsSnapshot, AppoObservation, timing_values
 
 
-@dataclass(frozen=True, slots=True)
-class StageTimings:
-    """Parent-process wall-clock durations for one consumed chunk."""
-
-    ingest_s: float
-    optimize_s: float
-    weight_publish_s: float
-    update_s: float
-
-
-def record_chunk_metrics(
-    log: TrainingLogger,
-    learner_metrics: Mapping[str, float],
-    record: CollectorMetrics,
-    stages: StageTimings,
-    *,
-    env_steps: int,
-    queue_depth: int,
-    wall_s: float,
-) -> None:
-    """Map APPO observations to keys/reductions without owning a logging window."""
-    for key, value in learner_metrics.items():
-        log.record(key, value)
-    values = {
-        "collector/latency_s": record.latency_s,
-        "collector/weight_lag": float(record.published_version - record.weight_version),
-        "collector/queue_depth": float(queue_depth),
-        "learner/update_s": stages.update_s,
-        "learner/optimize_s": stages.optimize_s,
-        "learner/weight_publish_s": stages.weight_publish_s,
-        "learner/ingest_s": stages.ingest_s,
-        "env_steps": float(env_steps),
-        "wall_s": wall_s,
-    }
-    for key, value in values.items():
-        log.record(key, value)
-    for key, value in record.env_metrics.items():
-        log.record(f"env/{key}", value)
-    log.record("Train/mean_reward", record.returns)
-    log.record("Train/mean_episode_length", record.lengths)
+def record_metrics(log: TrainingLogger, snapshot: AppoMetricsSnapshot, observation: AppoObservation) -> None:
+    log.record(snapshot.scalars)
+    log.record(timing_values(observation))

@@ -64,7 +64,10 @@ from consumed chunks; queue depth is the rollout queue in chunks; stage
 timings are host wall times of concurrent collector and learner processes and
 are never summed into a serial total. Collector stdout/stderr/warnings are
 redirected to `run_dir/logs/collector.log`; collector failures still travel
-the error channel with the log path reported. These console outputs do not
-change TensorBoard or live-metrics records.
+the error channel with the log path reported. Console and persisted metrics
+share canonical learner/environment/diagnostic values and recent-100 completed
+episode means. Timing values use the same measured boundaries and mean reduction,
+with independent console and logging windows; see the
+[training console contract](../wiki/design/training-console.md).
 
 Algorithm and data ownership details: [APPO design](../wiki/design/appo.md).
