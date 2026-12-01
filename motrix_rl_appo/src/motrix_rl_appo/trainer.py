@@ -28,6 +28,7 @@ from motrix_rl.contracts import TrainerBase, TrainerContext
 from motrix_rl.device import resolve_default_device
 from motrix_rl.log.python_logging import scoped_file_logging
 from motrix_rl.training_logger import TrainingLogger
+from motrix_rl.training_metrics import TrainingMetrics
 from motrix_rl.transport.ring import HostTransitionRing, RingCursors
 from motrix_rl.transport.weight_channel import (
     GpuIpcWeightSender,
@@ -37,11 +38,9 @@ from motrix_rl.transport.weight_channel import (
 from motrix_rl.worker import WorkerHandle, WorkerRuntime
 from motrix_rl_appo.collector import CollectorWorker
 from motrix_rl_appo.config import AppoCfg
-from motrix_rl_appo.console import AppoConsole
 from motrix_rl_appo.history import ChunkHistory
 from motrix_rl_appo.learner import APPOLearner
-from motrix_rl_appo.metrics import TIMING_KEYS, AppoMetricsState, AppoObservation, StageTimings
-from motrix_rl_appo.metrics_log import record_metrics
+from motrix_rl_appo.metrics import TIMING_KEYS, AppoMetricsState, AppoObservation, StageTimings, timing_values
 from motrix_rl_appo.networks import build_actor
 from motrix_rl_appo.transport import (
     CollectorConnection,
@@ -264,7 +263,14 @@ class AppoTrainer(TrainerBase):
                     initial_iteration=learner.update_count,
                     initial_env_steps=learner.global_step,
                 )
-                console = AppoConsole(panel, metrics_state, total_iterations=cfg.max_iterations)
+                output = TrainingMetrics(
+                    training_log,
+                    panel,
+                    total_iterations=cfg.max_iterations,
+                    initial_iteration=learner.update_count,
+                    initial_env_steps=learner.global_step,
+                    reductions=dict.fromkeys(TIMING_KEYS, "mean"),
+                )
                 last_received = time.monotonic()
                 boot.start()
                 boot.message("waiting for first rollout chunk")
@@ -275,7 +281,7 @@ class AppoTrainer(TrainerBase):
                         if time.monotonic() - last_received > cfg.worker_timeout:
                             raise TimeoutError(f"No APPO collector chunk for {cfg.worker_timeout}s")
                         if training_started:
-                            console.refresh()
+                            output.flush()
                         else:
                             boot.refresh()
                         stop.wait(0.001)
@@ -310,23 +316,20 @@ class AppoTrainer(TrainerBase):
                         queue_depth=ring.size(),
                     )
                     metrics_state.observe(observation)
-                    console.record(observation)
-                    console.refresh()
-                    record_metrics(training_log, metrics_state.snapshot(), observation)
-                    training_log.advance(
+                    output.record(metrics_state.snapshot().scalars | timing_values(observation))
+                    output.advance(
                         iterations=learner.update_count - training_log.iteration,
                         env_steps=learner.global_step - training_log.env_steps,
                     )
                     iteration = learner.update_count
-                    training_log.flush(force=iteration == cfg.max_iterations)
+                    output.flush(force=iteration == cfg.max_iterations)
                     if context.checkpoint.interval > 0 and iteration % context.checkpoint.interval == 0:
                         path = context.checkpoint_dir / f"checkpoint_{iteration}.pt"
                         self._save(learner, seed, path)
-                        panel.checkpoint(str(path))
-                console.refresh(force=True)
+                        output.checkpoint(str(path))
                 final_path = checkpoints.final_checkpoint_path(context.checkpoint_format, context.run_dir)
                 self._save(learner, seed, final_path)
-                panel.checkpoint(str(final_path))
+                output.checkpoint(str(final_path))
             except BaseException:
                 logger.exception("APPO learner failed")
                 raise

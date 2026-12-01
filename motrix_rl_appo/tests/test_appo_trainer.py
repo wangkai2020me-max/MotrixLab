@@ -119,15 +119,14 @@ def test_real_cartpole_spawn_resume_and_deterministic_play(tmp_path, monkeypatch
     from motrix_rl_appo import trainer as trainer_module
 
     forced_updates = []
-    refresh = trainer_module.AppoConsole.refresh
+    refresh = trainer_module.TrainingMetrics.flush
 
     def capture_refresh(self, *, force: bool = False) -> None:
         if force:
-            snapshot = self.state.snapshot()
-            forced_updates.append((snapshot.iteration, snapshot.env_steps))
+            forced_updates.append((self.iteration, self.env_steps))
         refresh(self, force=force)
 
-    monkeypatch.setattr(trainer_module.AppoConsole, "refresh", capture_refresh)
+    monkeypatch.setattr(trainer_module.TrainingMetrics, "flush", capture_refresh)
     cfg = AppoCfg(
         actor=NetworkCfg(hidden_dims=[8]),
         critic=NetworkCfg(hidden_dims=[8]),

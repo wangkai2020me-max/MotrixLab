@@ -13,23 +13,14 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
+from motrix_rl.log.accumulator import MetricAccumulator, Reduction
 from motrix_rl.log.schedule import IterationLogSchedule
 from motrix_rl.metrics import MetricsLogger
 
 logger = logging.getLogger(__name__)
-
-
-Reduction = Literal["mean", "last"]
-
-
-@dataclass
-class _Metric:
-    value: float = 0.0
-    count: int = 0
 
 
 class TrainingLogger:
@@ -62,12 +53,7 @@ class TrainingLogger:
         self._tensorboard: Any = None
         self._tensorboard_opened = False
         self._schedule = IterationLogSchedule(interval, initial_iteration=initial_iteration)
-        self._reductions = dict(reductions or {})
-        self._default_reduction = default_reduction
-        for reduction in (default_reduction, *self._reductions.values()):
-            if reduction not in ("mean", "last"):
-                raise ValueError(f"Unsupported metric reduction: {reduction!r}")
-        self._metrics: dict[str, _Metric] = {}
+        self._metrics = MetricAccumulator(reductions, default_reduction)
 
     @property
     def iteration(self) -> int:
@@ -94,20 +80,7 @@ class TrainingLogger:
         Mean weights individual samples, not per-call means. Empty iterables
         add nothing; keys absent from reductions use default_reduction.
         """
-        for key, value in metrics.items():
-            reduction = self._reductions.get(key, self._default_reduction)
-            metric = self._metrics.get(key)
-            samples = (value,) if isinstance(value, (int, float)) else value
-            for sample in samples:
-                if metric is None:
-                    metric = _Metric()
-                    self._metrics[key] = metric
-                if reduction == "mean":
-                    metric.value += sample
-                    metric.count += 1
-                else:
-                    metric.value = sample
-                    metric.count = 1
+        self._metrics.record(metrics)
 
     def due(self) -> bool:
         """Query cadence without consuming it or requiring recorded metrics.
@@ -125,7 +98,7 @@ class TrainingLogger:
         """
         if not self._metrics or (not force and not self.due()):
             return
-        values = {key: metric.value / metric.count for key, metric in self._metrics.items()}
+        values = self._metrics.snapshot()
         self._emit(values)
         self._metrics.clear()
         self._schedule.mark_logged(self._iteration)

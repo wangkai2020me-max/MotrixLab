@@ -3,8 +3,7 @@
 
 import pytest
 from motrix_rl_appo.collector import CollectorMetrics
-from motrix_rl_appo.metrics import TIMING_KEYS, AppoMetricsState, AppoObservation, StageTimings
-from motrix_rl_appo.metrics_log import record_metrics
+from motrix_rl_appo.metrics import TIMING_KEYS, AppoMetricsState, AppoObservation, StageTimings, timing_values
 
 from motrix_rl.metrics import MetricsLogger
 from motrix_rl.training_logger import TrainingLogger
@@ -25,8 +24,9 @@ def test_canonical_latest_scalars_and_mean_timings_share_recent_episode_snapshot
             3,
         )
         state.observe(observation)
+        log.record(state.snapshot().scalars)
+        log.record(timing_values(observation))
         log.advance(env_steps=8)
-        record_metrics(log, state.snapshot(), observation)
         log.flush()
     assert len(emitted) == 1
     values = emitted[0]
@@ -39,7 +39,7 @@ def test_canonical_latest_scalars_and_mean_timings_share_recent_episode_snapshot
     assert values["timing/collector/rollout_s"] == pytest.approx(0.15)
     assert values["timing/learner/ingest_s"] == pytest.approx(0.015)
     assert values["timing/learner/update_s"] == pytest.approx(0.03)
-    assert values["timing/learner/processing_s"] == pytest.approx(0.045)
+    assert values["timing/learner/total_s"] == pytest.approx(0.045)
 
 
 def test_no_completed_episodes_are_absent_not_zero_and_snapshots_own_mappings() -> None:

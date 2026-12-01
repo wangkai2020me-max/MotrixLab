@@ -35,12 +35,13 @@ class AppoObservation:
 
 
 TIMING_KEYS = (
+    "timing/collector/total_s",
     "timing/collector/rollout_s",
     "timing/learner/ingest_s",
-    "timing/learner/optimize_s",
-    "timing/learner/weight_publish_s",
+    "timing/learner/update/optimize_s",
+    "timing/learner/update/weight_publish_s",
     "timing/learner/update_s",
-    "timing/learner/processing_s",
+    "timing/learner/total_s",
 )
 
 
@@ -48,12 +49,13 @@ def timing_values(observation: AppoObservation) -> dict[str, float]:
     """One definition of timing keys/units/boundaries for every output."""
     stages = observation.timings
     return {
+        "timing/collector/total_s": observation.collector.latency_s,
         "timing/collector/rollout_s": observation.collector.latency_s,
         "timing/learner/ingest_s": stages.ingest_s,
-        "timing/learner/optimize_s": stages.optimize_s,
-        "timing/learner/weight_publish_s": stages.weight_publish_s,
+        "timing/learner/update/optimize_s": stages.optimize_s,
+        "timing/learner/update/weight_publish_s": stages.weight_publish_s,
         "timing/learner/update_s": stages.update_s,
-        "timing/learner/processing_s": stages.processing_s,
+        "timing/learner/total_s": stages.processing_s,
     }
 
 

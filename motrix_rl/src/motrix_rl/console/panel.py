@@ -11,9 +11,12 @@ import re
 import shutil
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from motrix_rl.console.metric_panel import MetricPanel
 
 from motrix_rl.console.boot import BootPanel, BootWorker
 from motrix_rl.system_metrics import CpuLoad, GpuDeviceUsage, MemoryUsage
@@ -85,6 +88,7 @@ class TrainingPanelStats:
     env_metrics: Mapping[str, Any] = field(default_factory=dict)
     timing_metrics: Mapping[str, Any] = field(default_factory=dict)
     diagnostics: Mapping[str, Any] = field(default_factory=dict)
+    metric_groups: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     # Independent roots represent concurrent timing scopes, never a serial sum.
     timings: tuple[TimingNode, ...] = ()
     cpu_load: CpuLoad | None = None
@@ -230,8 +234,9 @@ class BootPanelView:
 class TrainingPanelSession:
     """Own one training panel's terminal lifecycle and latest snapshot.
 
-    Providers only submit already-aggregated :class:`TrainingPanelStats` values;
-    this object owns Rich/TTY resources, refresh cadence, view input and cleanup.
+    Metrics are aggregated independently at display cadence. The session also
+    owns Rich/TTY resources, view input and cleanup; ``submit`` remains the
+    low-level entry point for already-built rendering snapshots.
     """
 
     def __init__(self, *, title: str = "rl", interval_seconds: float = 1.0) -> None:
@@ -243,6 +248,55 @@ class TrainingPanelSession:
         self._last_refresh = 0.0
         self._last_checkpoint: str | None = None
         self._closed = False
+        self._metrics: MetricPanel | None = None
+
+    def configure_metrics(
+        self,
+        *,
+        total_iterations: int,
+        initial_iteration: int,
+        initial_env_steps: int,
+        reductions: Mapping[str, Literal["mean", "last"]] | None = None,
+    ) -> None:
+        """Start an independent metric window and resume-aware progress clock."""
+        from motrix_rl.console.metric_panel import MetricPanel
+
+        self._metrics = MetricPanel(
+            total_iterations=total_iterations,
+            initial_iteration=initial_iteration,
+            initial_env_steps=initial_env_steps,
+            reductions=reductions,
+        )
+
+    def start_metrics(self, *, now: float | None = None) -> None:
+        """Begin the training phase after boot without losing progress or observations."""
+        if self._metrics is None:
+            raise RuntimeError("configure_metrics must be called before start_metrics")
+        self._metrics.start(now=now)
+
+    def record(self, values: Mapping[str, float | Iterable[float]]) -> None:
+        """Record observations without triggering aggregation or rendering."""
+        if self._closed:
+            return
+        if self._metrics is None:
+            raise RuntimeError("configure_metrics must be called before record")
+        self._metrics.record(values)
+
+    def advance(self, *, iterations: int = 1, env_steps: int) -> None:
+        """Add progress increments; initial counters are configured separately."""
+        if self._closed:
+            return
+        if self._metrics is None:
+            raise RuntimeError("configure_metrics must be called before advance")
+        self._metrics.advance(iterations=iterations, env_steps=env_steps)
+
+    def flush(self, *, force: bool = False) -> None:
+        """Aggregate and sample hardware only when a frame is due or forced."""
+        if self._closed or (not force and not self.due()):
+            return
+        if self._metrics is None:
+            raise RuntimeError("configure_metrics must be called before flush")
+        self.submit(self._metrics.snapshot(), force=True)
 
     @classmethod
     def open(cls, *, title: str = "rl", interval_seconds: float = 1.0, screen: bool = False) -> TrainingPanelSession:
@@ -486,6 +540,8 @@ def format_training_panel(stats: TrainingPanelStats, *, title: str = "rl") -> st
         _append_timing_node_lines(lines, root)
     if stats.diagnostics:
         lines.append(" diagnostics " + "   ".join(_format_metric_items(stats.diagnostics)))
+    for name, values in stats.metric_groups.items():
+        lines.append(f" {name} " + "   ".join(_format_metric_items(values)))
     lines.append("-" * width)
     return "\n".join(lines)
 
@@ -1044,7 +1100,16 @@ def render_training_panel(stats: TrainingPanelStats, *, title: str = "rl", view:
         lower = Group(*timing_blocks) if timing_blocks else Text("timing details unavailable", style="grey70")
     else:
         tail = (environment, diagnostics_card) if diagnostics_card else (environment,)
-        lower = Group(*left_blocks, *tail)
+        extra_cards = [
+            Panel(
+                _rich_compact_metric_grid(values, limit=None),
+                title=f"{name} ({len(values)})",
+                border_style="grey37",
+                padding=(0, 1),
+            )
+            for name, values in stats.metric_groups.items()
+        ]
+        lower = Group(*left_blocks, *tail, *extra_cards)
     blocks = [summary, lower, _prototype_tabs(stats, view)]
     if stats.checkpoint_path:
         blocks.insert(-1, Text(f"✓ saved checkpoint  {stats.checkpoint_path}", style="green"))

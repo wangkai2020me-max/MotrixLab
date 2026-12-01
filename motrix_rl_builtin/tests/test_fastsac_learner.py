@@ -144,6 +144,9 @@ def test_learner_timing_payload_preserves_explicit_and_unknown_parent_durations(
     sample = AsyncTrainingStatsAggregator(learning_starts=0).collect(source)
 
     assert sample is not None
-    learner = sample.stats.timings[1]
-    assert learner.name == "learner" and learner.duration_ms == 10.0
-    assert learner.children is timings
+    assert sample.scalars["timing/learner/total_s"] == 0.010
+    assert sample.scalars["timing/learner/update_s"] == 0.009
+    assert sample.scalars["timing/learner/update/critic_s"] == 0.006
+    assert sample.scalars["timing/learner/update/critic/backward_s"] == 0.004
+    assert sample.scalars["timing/learner/update/actor/forward_s"] == 0.005
+    assert "timing/learner/update/actor_s" not in sample.scalars

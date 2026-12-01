@@ -86,6 +86,18 @@ APPO 阶段由 trainer 直接报告：加载 checkpoint、启动 collector/等�
 
 `checkpoint(path)` 仅在文件保存和 manifest 登记均成功后调用；保留现有会话记住最近 checkpoint 的行为。保存失败不得显示成功通知；没有有效训练帧时也应能显示保存消息。
 
+### 2.4 统一指标入口
+
+`TrainingMetrics(logger, panel, total_iterations=..., initial_iteration=..., initial_env_steps=..., reductions=...)` 借用两端，提供唯一 record(mapping)/advance/flush 入口。一次 record 将相同样本送进两个独立的 MetricAccumulator，generator 只物化一次；日志按 iteration interval 输出，面板按 wall-clock cadence 输出，互不 drain。算法不再手工构造 TrainingPanelStats，APPO 私有 AppoConsole 删除。
+
+面板 configure_metrics 后使用与 logger 对齐的 record/advance/flush；train/env/reward 分卡，episode recent means/count 进入概览，collector/learner/async 进入诊断，其他前缀（含自定义sys键）单独分组，未命名前缀不丢弃。timing 使用秒值、斜线层级和 _s 后缀；total_s 显式定义所在父路径总时长，不猜测子项总和，渲染时转毫秒。结构化系统硬件观测仍由框架采样，boot/checkpoint 保持事件接口。
+
+计时报告携带 root/total_s 时定义该 root 的完整当前阶段集合：删除 latest/pending 中缺席旧阶段，共同阶段保留各自窗口 mean 样本；没有新 root 时保留整树，不拼入过期子阶段。多 learner 概览对 learner[N]/total_s 有效时长取均值，不相加并发时长。
+
+TrainingMetrics 统一根据进度生成 throughput/env_steps_per_s 与 throughput/iterations_per_s，记录到两端而非只在面板生成。start() 在 boot/handoff 完成后按当前观测计数重锚定训练 elapsed 和速率，保留恢复累计计数与缓冲指标，排除 spawn/compile/barrier 时间。
+
+TrainingMetrics checkpoint(path, iteration=...) 同时更新面板与日志，保留延迟事件历史iteration；关闭资源仍由 trainer 所有。底层 submit(TrainingPanelStats) 仅作为渲染适配入口保留，provider 不再使用。
+
 ## 3. APPO 指标映射
 
 APPO 增加一个小型的显示状态组件，建议放在实现包的 `console.py`。它仅接受明确类型的 counters、CollectorMetrics、Python learner metrics 和 phase durations，复用公共窗口并构造 TrainingPanelStats；不持有 learner、writer 或 worker，不发送 IPC，不重建一套通用 trainer abstraction。

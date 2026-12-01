@@ -35,12 +35,12 @@ from motrix_rl.device import resolve_default_device
 from motrix_rl.runs import annotate_run
 from motrix_rl.system_metrics import capture_system_info
 from motrix_rl.training_logger import TrainingLogger
+from motrix_rl.training_metrics import TrainingMetrics
 from motrix_rl.worker import WorkerError, WorkerHandle, WorkerPlacement, WorkerRuntime
 from motrix_rl_builtin.fastsac.agent import FastSacAgent
 from motrix_rl_builtin.fastsac.async_impl.stats import (
     AsyncTrainingStatsAggregator,
     AsyncTrainingStatsSource,
-    log_training_stats,
 )
 from motrix_rl_builtin.fastsac.async_impl.topology import resolve_fastsac_topology
 from motrix_rl_builtin.fastsac.async_impl.transport import (
@@ -375,6 +375,14 @@ class Trainer(TrainerBase):
         worker_logs: dict[str, Path] = {}
         failures: dict[str, WorkerError] = {}
         session = TrainingPanelSession.open(title=f"{self._env_name}/motrix.fastsac", screen=True)
+        metrics = TrainingMetrics(
+            training_log,
+            session,
+            total_iterations=num_iterations,
+            initial_iteration=resume_step,
+            initial_env_steps=resume_step * num_envs,
+            system_logging=True,
+        )
 
         def check_workers() -> bool:
             for worker in (*p_learners, *p_collectors):
@@ -524,7 +532,7 @@ class Trainer(TrainerBase):
                 boot.start()
                 while not stats_source.data_ready():
                     for notice in stats_source.drain():
-                        training_log.event("checkpoint_saved", iteration=notice["step"], path=notice["path"])
+                        metrics.checkpoint(notice["path"], iteration=notice["step"])
                     # A run shorter than replay warmup may end without an
                     # update payload; let normal shutdown collect its result.
                     if all(not p.is_alive for p in p_learners):
@@ -540,6 +548,11 @@ class Trainer(TrainerBase):
             stats_aggregator = AsyncTrainingStatsAggregator(
                 learning_starts=cfg.agent.learning_starts,
             )
+            metrics.advance(
+                iterations=control.collector_steps // num_collectors - metrics.iteration,
+                env_steps=control.collector_steps * per_collector_envs - metrics.env_steps,
+            )
+            metrics.start()
             training_log.event("run_started", iteration=resume_step, workers=len(expected))
         except BaseException:
             control.set_stop()
@@ -564,8 +577,16 @@ class Trainer(TrainerBase):
                 if all(not worker.is_alive for worker in p_learners):
                     break
                 if (sample := stats_aggregator.collect(stats_source)) is not None:
-                    session.submit(sample.stats)
-                    log_training_stats(training_log, sample)
+                    metrics.record(sample.scalars)
+                    metrics.advance(
+                        iterations=sample.step - metrics.iteration,
+                        env_steps=sample.env_steps - metrics.env_steps,
+                    )
+                    for notice in sample.checkpoint_notices:
+                        metrics.checkpoint(notice["path"], iteration=notice["step"])
+                    if sample.warmup_done:
+                        metrics.event("warmup_done")
+                    metrics.flush()
                 time.sleep(0.5)
         finally:
             # Ctrl+C reaches the parent as KeyboardInterrupt and every worker via
@@ -580,23 +601,26 @@ class Trainer(TrainerBase):
             check_workers()
             try:
                 if (sample := stats_aggregator.collect(stats_source)) is not None:
-                    session.submit(sample.stats, force=True)
-                    log_training_stats(training_log, sample, force=True)
-            except Exception:
-                pass
-            try:
-                session.close()
+                    metrics.record(sample.scalars)
+                    metrics.advance(
+                        iterations=sample.step - metrics.iteration,
+                        env_steps=sample.env_steps - metrics.env_steps,
+                    )
+                    for notice in sample.checkpoint_notices:
+                        metrics.checkpoint(notice["path"], iteration=notice["step"])
+                    if sample.warmup_done:
+                        metrics.event("warmup_done")
             except Exception:
                 pass
             try:
                 wall_time_s = time.perf_counter() - train_started_at
                 collector_steps = control.collector_steps
                 total_env_steps = collector_steps * per_collector_envs
-                training_log.advance(
+                metrics.advance(
                     iterations=collector_steps // num_collectors - training_log.iteration,
                     env_steps=total_env_steps - training_log.env_steps,
                 )
-                training_log.flush(force=True)
+                metrics.flush(force=True)
                 annotate_run(
                     self._context.run_dir,
                     performance={
