@@ -33,6 +33,12 @@ class FakeWorker:
         self.terminated = False
         self.killed = False
 
+    def check(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.process.close()
+
     def join(self, timeout: float) -> None:
         pass
 
@@ -46,20 +52,16 @@ class FakeWorker:
 
 def test_startup_timeout_and_clean_exit_are_reported() -> None:
     ctx = mp.get_context("spawn")
-    errors, error_tx = ctx.Pipe(duplex=False)
     startup, startup_tx = ctx.Pipe()
     try:
         waiting = []
         with pytest.raises(TimeoutError, match="startup metadata"):
-            wait_ready(FakeWorker(), errors, startup, timeout=0.001, on_wait=lambda: waiting.append(True))
+            wait_ready(FakeWorker(), startup, timeout=0.001, on_wait=lambda: waiting.append(True))
         assert waiting  # startup polling offers a log refresh without weakening the timeout
         with pytest.raises(RuntimeError, match="unexpectedly"):
-            check_worker(FakeWorker(alive=False), errors)
-        error_tx.send("original traceback")
-        with pytest.raises(RuntimeError, match="original traceback"):
-            check_worker(FakeWorker(), errors)
+            check_worker(FakeWorker(alive=False))
     finally:
-        for pipe in (errors, error_tx, startup, startup_tx):
+        for pipe in (startup, startup_tx):
             pipe.close()
 
 
@@ -266,7 +268,7 @@ def test_cleanup_failure_still_closes_logging_and_panel(tmp_path, monkeypatch) -
             closed.append("panel")
 
     class Log:
-        def __init__(self, run_dir, metrics):
+        def __init__(self, run_dir, metrics, **kwargs):
             pass
 
         def close(self):

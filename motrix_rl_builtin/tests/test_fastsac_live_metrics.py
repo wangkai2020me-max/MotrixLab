@@ -10,8 +10,8 @@ breaks dashboards as well as existing TensorBoard comparisons.
 
 from __future__ import annotations
 
-import contextlib
 import math
+import multiprocessing as mp
 import queue
 import re
 import threading
@@ -36,6 +36,7 @@ from motrix_rl.config import CheckpointConfig, LoggingConfig
 from motrix_rl.console.timing import timing_nodes_from_paths
 from motrix_rl.contracts import TrainerContext
 from motrix_rl.metrics import JsonlSink, MetricsLogger
+from motrix_rl.worker import Worker, WorkerError, WorkerHandle, WorkerPlacement, WorkerRuntime
 
 SYNC_TB_TAGS = {
     "rollout/mean_return",
@@ -453,7 +454,7 @@ class _Workers:
         crash_collector: int | None = None,
         live: bool = True,
     ) -> None:
-        from motrix_rl_builtin.fastsac.async_impl.worker import run_collector_process, run_learner_process
+        from motrix_rl_builtin.fastsac.async_impl.worker import CollectorWorker, LearnerWorker
 
         self.sink = sink
         self.stages = stages
@@ -461,7 +462,25 @@ class _Workers:
         self.live = live
         self.logging_interval = logging_interval
         self.exitcodes: dict[int, int] = {}
-        self.ctx = ThreadSpawnContext({run_learner_process: self.learner, run_collector_process: self.collector})
+        self.ctx = ThreadSpawnContext({LearnerWorker: self.learner, CollectorWorker: self.collector})
+
+    def start(
+        self,
+        task: Worker,
+        ctx: ThreadSpawnContext,
+        *,
+        name: str,
+        placement: WorkerPlacement,
+        runtime: WorkerRuntime,
+    ) -> WorkerHandle:
+        error_rx, error_tx = mp.Pipe(duplex=False)
+        process = ctx.Process(
+            target=task.run,
+            args=(task, placement, name, runtime, error_rx, error_tx),
+            name=name,
+        )
+        process.start()
+        return WorkerHandle(process, name=name, placement=placement, errors=error_rx)
 
     def learner(self, process) -> int:
         args = process.arguments
@@ -496,7 +515,6 @@ class _Workers:
                 checkpoint_path = str(Path(args["checkpoint_dir"]) / f"model_{step:07d}.pt")
                 args["learner_data_queue"].put({"rank": 0, "checkpoint_saved": {"step": step, "path": checkpoint_path}})
         if self.crash_collector is not None:
-            args["error_queue"].put((f"collector[{self.crash_collector}]", "Traceback: boom\n"))
             self.exitcodes[self.crash_collector] = 1
             self._wait_until(lambda: control.stop)
             return 0
@@ -519,7 +537,13 @@ class _Workers:
         handshake.report_ready("collector", collector_id)
         handshake.wait_for_start(control)
         self._wait_until(lambda: control.stop or collector_id in self.exitcodes)
-        return self.exitcodes.get(collector_id, 0)
+        exitcode = self.exitcodes.get(collector_id, 0)
+        if exitcode:
+            runtime = process.args[3]
+            runtime.log_path.parent.mkdir(parents=True, exist_ok=True)
+            runtime.log_path.write_text("Traceback: boom\n")
+            process.args[5].send_bytes(b"Traceback: boom\n")
+        return exitcode
 
 
 def _train_async(
@@ -550,8 +574,16 @@ def _train_async(
     monkeypatch.setattr(async_train, "resolve_fastsac_topology", lambda *args, **kwargs: topology)
     monkeypatch.setattr(async_train, "actor_param_numel", lambda *args: 0)
     monkeypatch.setattr(async_train, "capture_system_info", lambda **kwargs: {})
-    monkeypatch.setattr(async_train, "spawn_placement", lambda *args: contextlib.nullcontext())
-    monkeypatch.setattr(async_train, "inherit_log_stdio", lambda *args: contextlib.nullcontext())
+    monkeypatch.setattr(
+        async_train.CollectorWorker,
+        "start",
+        lambda task, ctx, **kwargs: workers.start(task, ctx, **kwargs),
+    )
+    monkeypatch.setattr(
+        async_train.LearnerWorker,
+        "start",
+        lambda task, ctx, **kwargs: workers.start(task, ctx, **kwargs),
+    )
     monkeypatch.setattr(async_train.Trainer, "_make_env", lambda self, *args, **kwargs: _ProbeEnv())
     (tmp_path / "metadata.json").write_text("{}")
     rl_cfg = SimpleNamespace(
@@ -677,7 +709,7 @@ def test_async_trainer_emits_tensorboard_tags_events_and_collector_env_steps(tmp
     # The logger holds a thread and locks: it must never be pickled into a worker.
     assert len(workers.ctx.processes) == NUM_COLLECTORS + 1
     for process in workers.ctx.processes:
-        values = (*process.args, *process.kwargs.values())
+        values = (*process.args, *process.arguments.values())
         assert not any(isinstance(value, (MetricsLogger, TrainerContext)) for value in values), process.name
 
 
@@ -729,7 +761,7 @@ def test_learner_sends_checkpoint_notices_only_for_live_metrics(tmp_path, monkey
     trainer.train()
 
     (learner,) = [process for process in workers.ctx.processes if "learner" in process.name]
-    assert learner.kwargs["notify_checkpoints"] is live
+    assert learner.arguments["notify_checkpoints"] is live
 
 
 def test_async_trainer_reports_worker_crash(tmp_path, monkeypatch):
@@ -737,7 +769,7 @@ def test_async_trainer_reports_worker_crash(tmp_path, monkeypatch):
     workers = _Workers(sink, [_Stage((11, 10))], crash_collector=1)
     trainer, _ = _train_async(tmp_path, monkeypatch, workers, num_iterations=40)
 
-    with pytest.raises(RuntimeError, match="collector 1"):
+    with pytest.raises(WorkerError, match="collector-1"):
         trainer.train()
 
     crash = _event(sink, "worker_crashed")
@@ -745,7 +777,7 @@ def test_async_trainer_reports_worker_crash(tmp_path, monkeypatch):
         "name": "worker_crashed",
         "worker": "fastsac-async-collector-1",
         "exitcode": 1,
-        "error_log": "async_errors/collector[1]_error.log",
+        "error_log": "logs/collector1.log",
     }
     assert (tmp_path / crash["error_log"]).read_text() == "Traceback: boom\n"
     assert "checkpoint_saved" not in {name for name, _ in _events(sink)}

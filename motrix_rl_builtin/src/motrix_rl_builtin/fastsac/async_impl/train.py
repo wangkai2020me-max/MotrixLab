@@ -20,7 +20,6 @@ import os
 import random
 import time
 from pathlib import Path
-from queue import Empty
 
 import numpy as np
 import torch
@@ -33,11 +32,10 @@ from motrix_rl.console import TrainingPanelSession
 from motrix_rl.console.boot import BootWorker
 from motrix_rl.contracts import TrainerBase, TrainerContext
 from motrix_rl.device import resolve_default_device
-from motrix_rl.log.process_logging import inherit_log_stdio
-from motrix_rl.numa import spawn_placement
 from motrix_rl.runs import annotate_run
 from motrix_rl.system_metrics import capture_system_info
 from motrix_rl.training_logger import TrainingLogger
+from motrix_rl.worker import WorkerError, WorkerHandle, WorkerPlacement, WorkerRuntime
 from motrix_rl_builtin.fastsac.agent import FastSacAgent
 from motrix_rl_builtin.fastsac.async_impl.stats import (
     AsyncTrainingStatsAggregator,
@@ -56,10 +54,10 @@ from motrix_rl_builtin.fastsac.async_impl.transport import (
 )
 from motrix_rl_builtin.fastsac.async_impl.transport.handshake import StartupHandshake
 from motrix_rl_builtin.fastsac.async_impl.worker import (
+    CollectorWorker,
+    LearnerWorker,
     actor_param_numel,
     build_env,
-    run_collector_process,
-    run_learner_process,
 )
 from motrix_rl_builtin.fastsac.config import FastSacCfg
 from motrix_rl_builtin.fastsac.wrap import FastSacEnvWrap
@@ -263,7 +261,6 @@ class Trainer(TrainerBase):
 
         ctx = mp.get_context("spawn")
         collector_data_queues = [ctx.Queue(maxsize=8) for _ in range(num_collectors)]
-        error_queue = ctx.Queue(maxsize=8)
         # Parent-owned panel data pipeline: collectors publish rollout snapshots
         # through collector_data_queues, while learners publish training payloads
         # through learner_data_queue. The parent aggregates both streams and
@@ -274,34 +271,7 @@ class Trainer(TrainerBase):
         # queues; workers report readiness, the parent renders a boot panel
         # and releases everyone at once.
         handshake = StartupHandshake(ctx, num_collectors)
-        reported_errors: set[tuple[str, str]] = set()
         seed = self._context.seed
-
-        def _record_error_trace(process_name: str, traceback_text: str) -> Path:
-            error_dir = self._context.run_dir / "async_errors"
-            error_dir.mkdir(parents=True, exist_ok=True)
-            error_path = error_dir / f"{process_name}_error.log"
-            error_path.write_text(traceback_text)
-            return error_path
-
-        def _drain_child_errors() -> list[tuple[str, str]]:
-            errors = []
-            while True:
-                try:
-                    process_name, traceback_text = error_queue.get_nowait()
-                except Empty:
-                    break
-                key = (process_name, traceback_text)
-                if key in reported_errors:
-                    continue
-                reported_errors.add(key)
-                errors.append(key)
-
-                error_path = _record_error_trace(process_name, traceback_text)
-                print(f"[motrix.fastsac async] {process_name} traceback written to {error_path}")
-                print(traceback_text.rstrip())
-            return errors
-
         unique_collector_devices = list(dict.fromkeys(str(d) for d in collector_devices))
         collector_banner = (
             unique_collector_devices[0] if len(unique_collector_devices) == 1 else unique_collector_devices
@@ -325,131 +295,158 @@ class Trainer(TrainerBase):
             rendezvous_path.parent.mkdir(parents=True, exist_ok=True)
             rendezvous_path.unlink(missing_ok=True)  # the file store requires a fresh file
             rendezvous_file = str(rendezvous_path)
-        p_learners = [
-            ctx.Process(
-                target=run_learner_process,
-                args=(
-                    cfg,
-                    num_envs,
-                    dims,
-                    action_scale,
-                    action_bias,
-                    [
-                        rings[index]
-                        for index in range(num_collectors)
-                        if topology.transition_channels[index].consumer_id == rank
-                    ],
-                    # every rank publishes to its OWN collectors; rank 0 is
-                    # additionally the logger / checkpointer.
-                    [weights[index] for index in range(num_collectors) if weight_channels[index].producer_id == rank],
-                    control,
-                    error_queue,
-                    num_iterations,
-                    logging_interval,
-                    save_interval,
-                    str(self._context.run_dir),
-                    str(self._context.checkpoint_dir),
-                    self._context.checkpoint_format,
-                    self._resume_from,
-                    seed,
-                    handshake,
+        learner_tasks = [
+            LearnerWorker(
+                cfg=cfg,
+                num_envs=num_envs,
+                dims=dims,
+                action_scale=action_scale,
+                action_bias=action_bias,
+                rings=[rings[i] for i in range(num_collectors) if transition_channels[i].consumer_id == rank],
+                weights=[weights[i] for i in range(num_collectors) if weight_channels[i].producer_id == rank],
+                control=control,
+                num_iterations=num_iterations,
+                logging_interval=logging_interval,
+                save_interval=save_interval,
+                run_dir=str(self._context.run_dir),
+                checkpoint_dir=str(self._context.checkpoint_dir),
+                checkpoint_format=self._context.checkpoint_format,
+                resume_from=self._resume_from,
+                handshake=handshake,
+                rank=rank,
+                observation_spec=observation_spec,
+                learner_data_queue=learner_data_queue,
+                num_learners=num_learners,
+                rendezvous_file=rendezvous_file,
+                learner_device=topology.learners[rank].device,
+                notify_checkpoints=training_log.live.enabled,
+                all_rings=rings,
+                weight_ipc=[weight_ipc[i] for i in range(num_collectors) if weight_channels[i].producer_id == rank],
+                collector_ids=[
+                    transition_channels[i].channel_id
+                    for i in range(num_collectors)
+                    if transition_channels[i].consumer_id == rank
+                ],
+                final_stores=(
+                    [final_stores[i] for i in range(num_collectors) if transition_channels[i].consumer_id == rank]
+                    if final_stores is not None
+                    else None
                 ),
-                kwargs={
-                    "rank": rank,
-                    "observation_spec": observation_spec,
-                    "learner_data_queue": learner_data_queue,
-                    "num_learners": num_learners,
-                    "rendezvous_file": rendezvous_file,
-                    "learner_device": str(topology.learners[rank].device),
-                    "notify_checkpoints": training_log.live.enabled,
-                    "all_rings": rings,
-                    "weight_ipc": [
-                        weight_ipc[index]
-                        for index in range(num_collectors)
-                        if weight_channels[index].producer_id == rank
-                    ],
-                    "collector_ids": [
-                        topology.transition_channels[index].channel_id
-                        for index in range(num_collectors)
-                        if topology.transition_channels[index].consumer_id == rank
-                    ],
-                    "learner_cpus": topology.learners[rank].cpus if learner_numa_nodes else None,
-                    "learner_numa_node": learner_numa_nodes[rank] if learner_numa_nodes else None,
-                    "final_stores": (
-                        [
-                            final_stores[index]
-                            for index in range(num_collectors)
-                            if topology.transition_channels[index].consumer_id == rank
-                        ]
-                        if final_stores is not None
-                        else None
-                    ),
-                },
-                name="fastsac-async-learner" if num_learners == 1 else f"fastsac-async-learner-{rank}",
             )
             for rank in range(num_learners)
         ]
-        p_collectors = [
-            ctx.Process(
-                target=run_collector_process,
-                kwargs={
-                    "env_spec": self._env_spec,
-                    "cfg": cfg,
-                    "num_envs": env_shards[i],
-                    "dims": dims,
-                    "action_scale": action_scale,
-                    "action_bias": action_bias,
-                    "ring": rings[i],
-                    "weights": weights[i],
-                    "control": control,
-                    "collector_data_queue": collector_data_queues[i],
-                    "error_queue": error_queue,
-                    "num_iterations": num_iterations,
-                    "logging_interval": logging_interval,
-                    "is_resume": is_resume,
-                    "seed": None if seed is None else seed + i,
-                    "collector_id": i,
-                    "numa_node": numa_nodes[i],
-                    "cpus": topology.collectors[i].cpus,
-                    "collector_device": topology.collectors[i].infer_device,
-                    "run_dir": str(self._context.run_dir),
-                    "handshake": handshake,
-                    "final_store": final_stores[i] if final_stores is not None else None,
-                },
-                name=f"fastsac-async-collector-{i}",
+        collector_tasks = [
+            CollectorWorker(
+                env_spec=self._env_spec,
+                cfg=cfg,
+                num_envs=env_shards[i],
+                dims=dims,
+                action_scale=action_scale,
+                action_bias=action_bias,
+                ring=rings[i],
+                weights=weights[i],
+                control=control,
+                collector_data_queue=collector_data_queues[i],
+                num_iterations=num_iterations,
+                logging_interval=logging_interval,
+                is_resume=is_resume,
+                seed=None if seed is None else seed + i,
+                collector_id=i,
+                collector_device=topology.collectors[i].infer_device,
+                handshake=handshake,
+                final_store=final_stores[i] if final_stores is not None else None,
             )
             for i in range(num_collectors)
         ]
-        # Process name -> the role a worker reports its traceback under (see worker.py).
-        error_roles = {
-            p.name: ("learner" if num_learners == 1 else f"learner[{rank}]") for rank, p in enumerate(p_learners)
-        }
-        error_roles.update({p.name: f"collector[{i}]" for i, p in enumerate(p_collectors)})
-
-        # Start each child while the parent is pre-placed on the child's NUMA
-        # node: spawn children re-import torch/simulator before their entry
-        # function runs, and affinity + memory policy survive fork+exec, so
-        # the child's import-time allocations are node-local from the start
-        # (the worker re-binds itself afterwards as a no-op refinement).
         log_dir = self._context.run_dir / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         learner_log_name = (lambda rank: f"learner{rank}.log") if num_learners > 1 else (lambda rank: "learner.log")
+        p_learners: list[WorkerHandle] = []
+        p_collectors: list[WorkerHandle] = []
+        worker_logs: dict[str, Path] = {}
+        failures: dict[str, WorkerError] = {}
         session = TrainingPanelSession.open(title=f"{self._env_name}/motrix.fastsac", screen=True)
+
+        def check_workers() -> bool:
+            for worker in (*p_learners, *p_collectors):
+                if worker.name in failures:
+                    continue
+                try:
+                    worker.check()
+                except WorkerError as exc:
+                    failures[worker.name] = exc
+                    control.set_stop()
+                    training_log.event(
+                        "worker_crashed",
+                        step=control.collector_steps // num_collectors,
+                        worker=worker.name,
+                        exitcode=worker.exitcode,
+                        error_log=worker_logs[worker.name].relative_to(self._context.run_dir).as_posix(),
+                    )
+            return bool(failures)
+
+        def shutdown(workers: list[WorkerHandle]) -> None:
+            for worker in workers:
+                try:
+                    worker.join(timeout=8.0)
+                    if worker.is_alive:
+                        worker.terminate()
+                        worker.join(timeout=3.0)
+                    if worker.is_alive:
+                        worker.kill()
+                        worker.join(timeout=3.0)
+                except Exception as exc:
+                    print(f"[motrix.fastsac async] shutdown of {worker.name} failed: {exc}")
+
+        def close_resources() -> None:
+            # Independent cleanup attempts preserve the original training failure.
+            resources = [
+                session,
+                training_log,
+                handshake,
+                learner_data_queue,
+                *collector_data_queues,
+                *p_learners,
+                *p_collectors,
+            ]
+            for resource in resources:
+                try:
+                    resource.close()
+                except Exception as exc:
+                    print(f"[motrix.fastsac async] closing resource failed: {exc}")
+
         try:
-            for rank, p in enumerate(p_learners):
-                with (
-                    spawn_placement(learner_numa_nodes[rank] if learner_numa_nodes else None, f"learner-spawn[{rank}]"),
-                    inherit_log_stdio(log_dir / learner_log_name(rank)),
-                ):
-                    p.start()
-            for i, p in enumerate(p_collectors):
-                with (
-                    spawn_placement(numa_nodes[i], f"collector-spawn[{i}]"),
-                    inherit_log_stdio(log_dir / f"collector{i}.log"),
-                ):
-                    p.start()
+            for rank, task in enumerate(learner_tasks):
+                name = "fastsac-async-learner" if num_learners == 1 else f"fastsac-async-learner-{rank}"
+                worker_logs[name] = log_dir / learner_log_name(rank)
+                p_learners.append(
+                    task.start(
+                        ctx,
+                        name=name,
+                        placement=WorkerPlacement(
+                            numa_node=learner_numa_nodes[rank] if learner_numa_nodes else None,
+                            cpus=tuple(topology.learners[rank].cpus) if learner_numa_nodes else (),
+                        ),
+                        runtime=WorkerRuntime(seed=None if seed is None else seed + rank, log_path=worker_logs[name]),
+                    )
+                )
+            for i, task in enumerate(collector_tasks):
+                name = f"fastsac-async-collector-{i}"
+                worker_logs[name] = log_dir / f"collector{i}.log"
+                p_collectors.append(
+                    task.start(
+                        ctx,
+                        name=name,
+                        placement=WorkerPlacement(numa_node=numa_nodes[i], cpus=tuple(topology.collectors[i].cpus)),
+                        runtime=WorkerRuntime(seed=task.seed, log_path=worker_logs[name]),
+                    )
+                )
         except BaseException:
-            session.close()
+            control.set_stop()
+            handshake.release()
+            shutdown(p_collectors)
+            shutdown(p_learners)
+            close_resources()
             raise
 
         # -------------------------------------------------- startup panel + barrier
@@ -460,12 +457,12 @@ class Trainer(TrainerBase):
         expected = {("collector", i) for i in range(num_collectors)} | {("learner", r) for r in range(num_learners)}
         ready: set[tuple[str, int]] = set()
         boot_deadline = time.monotonic() + max(float(os.environ.get("MOTRIX_BOOT_TIMEOUT_S", "600")), 30.0)
-        worker_logs = {
+        boot_logs = {
             **{("collector", i): log_dir / f"collector{i}.log" for i in range(num_collectors)},
             **{("learner", rank): log_dir / learner_log_name(rank) for rank in range(num_learners)},
         }
         # Worker identities are spawn-fixed; readiness is reported as events.
-        workers = tuple(BootWorker(f"{role}[{index}]", worker_logs[role, index]) for role, index in sorted(expected))
+        workers = tuple(BootWorker(f"{role}[{index}]", boot_logs[role, index]) for role, index in sorted(expected))
         boot = session.boot_panel(workers)
 
         # Panel-data state must exist BEFORE the boot barrier: the handoff
@@ -493,18 +490,8 @@ class Trainer(TrainerBase):
                     ready |= fresh
                     boot.mark_ready(*(f"{role}[{index}]" for role, index in fresh))
                 boot.refresh()  # log tails advance even without new readiness
-                try:
-                    process_name, traceback_text = error_queue.get_nowait()
-                except Empty:
-                    process_name = None
-                if process_name is not None:
-                    control.set_stop()
-                    _record_error_trace(process_name, traceback_text)
-                    abort_reason = (
-                        f"worker {process_name} failed during startup "
-                        f"(traceback: async_errors/{process_name}_error.log)"
-                    )
-                    break
+                if check_workers():
+                    raise next(iter(failures.values()))
                 if time.monotonic() > boot_deadline:
                     control.set_stop()
                     missing = sorted(expected - ready)
@@ -531,26 +518,27 @@ class Trainer(TrainerBase):
                         training_log.event("checkpoint_saved", step=notice["step"], path=notice["path"])
                     # A run shorter than replay warmup may end without an
                     # update payload; let normal shutdown collect its result.
-                    if all(not p.is_alive() for p in p_learners):
+                    if all(not p.is_alive for p in p_learners):
                         break
-                    try:
-                        process_name, traceback_text = error_queue.get_nowait()
-                    except Empty:
-                        process_name = None
-                    if process_name is not None:
-                        control.set_stop()
-                        _record_error_trace(process_name, traceback_text)
-                        abort_reason = f"worker {process_name} failed after startup"
-                        break
+                    if check_workers():
+                        raise next(iter(failures.values()))
                     boot.message(stats_source.handoff_gate_line())
                     time.sleep(0.25)
             if abort_reason is not None:
                 session.close()
                 print(f"[motrix.fastsac async] {abort_reason}; aborting.")
                 raise RuntimeError(abort_reason)
+            stats_aggregator = AsyncTrainingStatsAggregator(
+                learning_starts=cfg.agent.learning_starts,
+                logging_interval=logging_interval,
+            )
             training_log.event("run_started", step=resume_step, workers=len(expected))
         except BaseException:
-            session.close()
+            control.set_stop()
+            handshake.release()
+            shutdown(p_collectors)
+            shutdown(p_learners)
+            close_resources()
             raise
         finally:
             handshake.release()  # idempotent; frees workers on an aborted boot
@@ -559,40 +547,14 @@ class Trainer(TrainerBase):
         # rollout snapshots + every learner rank's payload) AND the whole
         # machine: it is unbound, so the system panel shows all cores, and
         # workers stay peers with no "primary renderer" role.
-        try:
-            stats_aggregator = AsyncTrainingStatsAggregator(
-                learning_starts=cfg.agent.learning_starts,
-                logging_interval=logging_interval,
-            )
-
-        except BaseException:
-            session.close()
-            raise
 
         try:
             # monitor: exit when every learner has finished; abort all if any worker crashes.
             while True:
-                crashed = [p for p in (*p_learners, *p_collectors) if not p.is_alive() and p.exitcode not in (0, None)]
-                learners_done = [p for p in p_learners if not p.is_alive()]
-                if crashed:
-                    for p in crashed:
-                        print(f"[motrix.fastsac async] {p.name} crashed (exit {p.exitcode}); stopping.")
-                    _drain_child_errors()
-                    crash_step = control.collector_steps // num_collectors
-                    for p in crashed:
-                        error_log = Path("async_errors") / f"{error_roles[p.name]}_error.log"
-                        training_log.event(
-                            "worker_crashed",
-                            step=crash_step,
-                            worker=p.name,
-                            exitcode=p.exitcode,
-                            error_log=error_log.as_posix() if (self._context.run_dir / error_log).exists() else None,
-                        )
+                if check_workers():
                     break
-                if learners_done:
-                    _drain_child_errors()
-                    if len(learners_done) == len(p_learners):
-                        break
+                if all(not worker.is_alive for worker in p_learners):
+                    break
                 if (sample := stats_aggregator.collect(stats_source)) is not None:
                     session.submit(sample.stats)
                     log_training_stats(training_log, sample)
@@ -605,28 +567,9 @@ class Trainer(TrainerBase):
             # GPU memory were produced).
             control.set_stop()
 
-            def _shutdown(processes, grace_s):
-                for p in processes:
-                    try:
-                        p.join(timeout=grace_s)
-                        if not p.is_alive():
-                            continue
-                        print(f"[motrix.fastsac async] terminating {p.name}")
-                        p.terminate()  # SIGTERM: unwinds queue feeder threads
-                        p.join(timeout=3.0)
-                        if p.is_alive():
-                            print(f"[motrix.fastsac async] killing {p.name}")
-                            p.kill()  # SIGKILL: e.g. blocked inside a NCCL collective
-                            p.join(timeout=3.0)
-                    except Exception as exc:  # noqa: BLE001 - isolation by design
-                        print(f"[motrix.fastsac async] shutdown of {p.name} failed: {exc}")
-
-            _shutdown(p_collectors, grace_s=8.0)
-            _shutdown(p_learners, grace_s=8.0)
-            try:
-                _drain_child_errors()
-            except Exception:
-                pass
+            shutdown(p_collectors)
+            shutdown(p_learners)
+            check_workers()
             try:
                 if (sample := stats_aggregator.collect(stats_source)) is not None:
                     session.submit(sample.stats, force=True)
@@ -637,44 +580,24 @@ class Trainer(TrainerBase):
                 session.close()
             except Exception:
                 pass
-            wall_time_s = time.perf_counter() - train_started_at
-            total_env_steps = control.collector_steps * per_collector_envs
-            annotate_run(
-                self._context.run_dir,
-                performance={
-                    "num_envs": num_envs,
-                    "iterations": num_iterations,
-                    "total_env_steps": total_env_steps,
-                    "wall_time_s": round(wall_time_s, 1),
-                    "mean_env_steps_per_s": int(total_env_steps / max(wall_time_s, 1e-9)),
-                },
-            )
-            training_log.close()
             try:
-                learner_data_queue.close()
-            except Exception:
-                pass
-            handshake.close()
-            for collector_data_queue in collector_data_queues:
-                try:
-                    while True:
-                        collector_data_queue.get_nowait()
-                except Exception:
-                    pass
-                collector_data_queue.close()
-            try:
-                error_queue.close()
-            except Exception:
-                pass
-
-        for p in p_learners:
-            if p.exitcode not in (0, None):
-                raise RuntimeError(
-                    f"motrix.fastsac async learner process '{p.name}' failed with exit code {p.exitcode}"
+                wall_time_s = time.perf_counter() - train_started_at
+                total_env_steps = control.collector_steps * per_collector_envs
+                annotate_run(
+                    self._context.run_dir,
+                    performance={
+                        "num_envs": num_envs,
+                        "iterations": num_iterations,
+                        "total_env_steps": total_env_steps,
+                        "wall_time_s": round(wall_time_s, 1),
+                        "mean_env_steps_per_s": int(total_env_steps / max(wall_time_s, 1e-9)),
+                    },
                 )
-        for i, p in enumerate(p_collectors):
-            if p.exitcode not in (0, None):
-                raise RuntimeError(f"motrix.fastsac async collector {i} process failed with exit code {p.exitcode}")
+            finally:
+                close_resources()
+
+        if failures:
+            raise next(iter(failures.values()))
         # The primary learner wrote the final checkpoint before exiting cleanly.
         final_path = checkpoints.final_checkpoint_path(self._context.checkpoint_format, self._context.run_dir)
         if final_path.exists():

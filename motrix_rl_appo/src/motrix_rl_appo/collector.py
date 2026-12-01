@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 import time
-import traceback
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from multiprocessing.queues import Queue
@@ -199,7 +198,6 @@ class CollectorWorker(Worker):
     cfg: AppoCfg
     policy_device: str
     stop: Event
-    errors: Connection
     startup: Connection
     metrics: Queue
 
@@ -254,15 +252,8 @@ class CollectorWorker(Worker):
                 )
                 if not publish_chunk(ring, chunk, self.stop, self.cfg.worker_timeout):
                     return
-        except BaseException:
-            try:
-                self.errors.send(traceback.format_exc())
-            except (BrokenPipeError, EOFError, OSError):
-                pass
-            raise
         finally:
             self.startup.close()
-            self.errors.close()
             # Do not wait for a queue feeder after the consumer has stopped.
             self.metrics.cancel_join_thread()
             self.metrics.close()

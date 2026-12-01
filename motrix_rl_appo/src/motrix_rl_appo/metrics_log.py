@@ -6,7 +6,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from motrix_rl.log.metric_window import MetricWindow
+from motrix_rl.training_logger import TrainingLogger
 from motrix_rl_appo.collector import CollectorMetrics
 
 
@@ -21,7 +21,7 @@ class StageTimings:
 
 
 def record_chunk_metrics(
-    window: MetricWindow,
+    log: TrainingLogger,
     learner_metrics: Mapping[str, float],
     record: CollectorMetrics,
     stages: StageTimings,
@@ -32,7 +32,7 @@ def record_chunk_metrics(
 ) -> None:
     """Map APPO observations to keys/reductions without owning a logging window."""
     for key, value in learner_metrics.items():
-        window.record(key, value)
+        log.record(key, value)
     values = {
         "collector/latency_s": record.latency_s,
         "collector/weight_lag": float(record.published_version - record.weight_version),
@@ -45,8 +45,8 @@ def record_chunk_metrics(
         "wall_s": wall_s,
     }
     for key, value in values.items():
-        window.record(key, value)
+        log.record(key, value)
     for key, value in record.env_metrics.items():
-        window.record(f"env/{key}", value)
-    window.record("Train/mean_reward", record.returns)
-    window.record("Train/mean_episode_length", record.lengths)
+        log.record(f"env/{key}", value)
+    log.record("Train/mean_reward", record.returns)
+    log.record("Train/mean_episode_length", record.lengths)

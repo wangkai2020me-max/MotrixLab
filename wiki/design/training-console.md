@@ -121,11 +121,11 @@ APPO 增加一个小型的显示状态组件，建议放在实现包的 `console
 
 ### 3.2 日志窗口完全独立
 
-APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。`motrix_rl.log.metric_window.MetricWindow` 借用 logger，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(key, value)` 只记录数值，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。`flush(step, env_steps=..., force=False)` 按调用方提供的 step 取模判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。
+APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(key, value)` 只记录数值，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。`flush(step, env_steps=..., force=False)` 按调用方提供的 step 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。`scalars()` 立即分发已聚合 payload，不改变 host 窗口或其节拍；event 也立即发送。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
 
 APPO 仅保留无状态 key/value 映射：episode 样本用 mean，其余标量用 last；trainer 传 update_count 作为 step，最终迭代 force flush。保留现有 tags、step、env_steps 与窗口清空语义。显示窗口独立，不能 drain 或 clear 日志窗口。其他 provider 的现有 scalars 入口不强制迁移。
 
-异步轮询可能跳过 step 的整数倍。通用 `StepLogSchedule` 从 initial_step 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。MetricWindow 复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
+异步轮询可能跳过 step 的整数倍。通用 `StepLogSchedule` 从 initial_step 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。TrainingLogger 的 host 窗口复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
 
 系统采样由 `motrix_rl.system_metrics.SystemSampler` 生成 UI 无关的 `SystemStats`；面板和 `motrix_rl.log.system_metrics.system_scalars` 各自映射同一观测，不以 TrainingPanelStats 作为日志输入。保持 provider 的输出范围：FastSAC 的 sys/* 仅发 live，APPO 不自动新增系统指标。
 
@@ -160,8 +160,10 @@ FastSAC 已有 spawn 继承 stdout/stderr 文件描述符、child 内 logging �
 1. 父进程建立日志目录，在 Process.start 的短作用域内让子进程继承日志 fd，覆盖 spawn 重导入 Torch/simulator 时的 Python 和 native 输出。
 2. 重定向前后 flush 父进程 Python 输出流，finally 中立即恢复父进程 fd；此机制修改进程全局 fd，必须串行启动，不能声称线程局部重定向。spawn guard 内不渲染 UI；其他父进程线程在该极短区间的输出也可能进入 worker 日志，这一限制需文档化。
 3. child bootstrap 在 placement/runtime 初始化前配置 logging 及 fd 1/2，后续 stdout、stderr、warnings、traceback 与 native 输出都留在文件。所有自有 fd 都有明确关闭路径。
-4. APPO 给 collector 传入 run 下的固定日志路径，现有 error pipe 保持不变，完整异常仍上报父进程；父进程错误信息附带日志路径。
-5. 父进程使用同一个 console 的受控输出显示重要 warning/status。关闭 Live 后正常输出最终异常。不引入日志转发队列或日志尾部线程。
+4. APPO 给 collector 传入固定日志路径；错误通道由 Worker.start 创建和管理，bootstrap 捕获初始化/run 异常，发送有界 UTF-8 摘要后重新抛出，完整 traceback 留在进程日志。WorkerHandle.check 非阻塞并缓存报告，未收到报告时仍依据非零 exitcode 报 WorkerError；正常退出由算法判断是否提前结束。WorkerHandle.close 在退出后释放进程与接收端，start 失败关闭两端；startup/metrics/stop 的算法协议不混入错误通道。
+5. FastSAC async 的 CollectorWorker/LearnerWorker 同样继承框架 Worker；父侧为各 rank/collector 传 WorkerPlacement 和 WorkerRuntime，bootstrap 统一日志隔离、NUMA 和派生 seed。父侧通过 handle.check 消费错误并发送 worker_crashed 事件，错误日志路径指向已有 logs 文件，不另设 error_queue 或重复 async_errors 文件。startup barrier、DDP、ring/weight slots 与全组停止策略仍归 FastSAC。正常结束/启动失败均回收已启动 handles；启动一半失败也必须释放 barrier 和停止同组。
+
+6. 父进程使用同一个 console 的受控输出显示重要 warning/status。关闭 Live 后正常输出最终异常。不引入日志转发队列或日志尾部线程。
 
 警告不再散落到终端，但仍完整可查：启动阶段显示 collector 日志位置，失败时再次给出位置和 error pipe traceback。非 TTY 也保留日志文件和失败摘要，不静默丢弃诊断。`logging.captureWarnings` 不作为必要条件，默认 warnings stderr 本身已写入文件；是否使用它只影响日志格式。
 

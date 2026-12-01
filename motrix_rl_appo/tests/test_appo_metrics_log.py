@@ -6,7 +6,6 @@
 from motrix_rl_appo.collector import CollectorMetrics
 from motrix_rl_appo.metrics_log import StageTimings, record_chunk_metrics
 
-from motrix_rl.log.metric_window import MetricWindow
 from motrix_rl.metrics import MetricsLogger
 from motrix_rl.training_logger import TrainingLogger
 
@@ -14,8 +13,9 @@ from motrix_rl.training_logger import TrainingLogger
 def test_chunk_metrics_preserve_tags_and_episode_sample_weighting(monkeypatch) -> None:
     emitted = []
     monkeypatch.setattr(TrainingLogger, "scalars", lambda self, values, step, **kw: emitted.append((values, step, kw)))
-    window = MetricWindow(
-        TrainingLogger("unused", MetricsLogger.disabled()),
+    window = TrainingLogger(
+        "unused",
+        MetricsLogger.disabled(),
         interval=2,
         reductions={"Train/mean_reward": "mean", "Train/mean_episode_length": "mean"},
     )

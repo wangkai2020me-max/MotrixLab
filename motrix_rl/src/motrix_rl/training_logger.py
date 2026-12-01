@@ -12,13 +12,24 @@ builds its scalars once and never talks to either output directly. See
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from motrix_rl.log.schedule import StepLogSchedule
 from motrix_rl.metrics import MetricsLogger
 
 logger = logging.getLogger(__name__)
+
+
+Reduction = Literal["mean", "last"]
+
+
+@dataclass
+class _Metric:
+    value: float = 0.0
+    count: int = 0
 
 
 class TrainingLogger:
@@ -31,11 +42,60 @@ class TrainingLogger:
     reports the run state and closes it; :meth:`close` closes only TensorBoard.
     """
 
-    def __init__(self, log_dir: str | Path, live: MetricsLogger) -> None:
+    def __init__(
+        self,
+        log_dir: str | Path,
+        live: MetricsLogger,
+        *,
+        interval: int = 1,
+        initial_step: int = 0,
+        reductions: Mapping[str, Reduction] | None = None,
+        default_reduction: Reduction = "last",
+    ) -> None:
         self._log_dir = Path(log_dir)
         self.live = live
         self._tensorboard: Any = None
         self._tensorboard_opened = False
+        self._schedule = StepLogSchedule(interval, initial_step=initial_step)
+        self._reductions = dict(reductions or {})
+        self._default_reduction = default_reduction
+        for reduction in (default_reduction, *self._reductions.values()):
+            if reduction not in ("mean", "last"):
+                raise ValueError(f"Unsupported metric reduction: {reduction!r}")
+        self._metrics: dict[str, _Metric] = {}
+
+    def record(self, key: str, value: float | Iterable[float]) -> None:
+        """Accumulate host samples with construction-time mean/last policy.
+
+        Mean weights individual samples, not per-call means. Empty iterables
+        add nothing; keys absent from reductions use default_reduction.
+        """
+        reduction = self._reductions.get(key, self._default_reduction)
+        metric = self._metrics.get(key)
+        samples = (value,) if isinstance(value, (int, float)) else value
+        for sample in samples:
+            if metric is None:
+                metric = _Metric()
+                self._metrics[key] = metric
+            if reduction == "mean":
+                metric.value += sample
+                metric.count += 1
+            else:
+                metric.value = sample
+                metric.count = 1
+
+    def flush(self, step: int, *, env_steps: int, force: bool = False) -> None:
+        """Emit buffered host metrics on boundary crossings or force.
+
+        Success clears samples and advances cadence; failure retains them.
+        Already-aggregated scalars/event calls bypass this window entirely.
+        """
+        if not self._metrics or (not force and not self._schedule.due(step)):
+            return
+        values = {key: metric.value / metric.count for key, metric in self._metrics.items()}
+        self.scalars(values, step, env_steps=env_steps)
+        self._metrics.clear()
+        self._schedule.mark_logged(step)
 
     def scalars(
         self,
@@ -46,7 +106,7 @@ class TrainingLogger:
         live_extra: Callable[[], Mapping[str, float]] | None = None,
         placeholders: Collection[str] = (),
     ) -> None:
-        """Log one window: *values* to TensorBoard under their keys as tags, and live.
+        """Immediately dispatch a pre-aggregated payload; bypass buffering and cadence.
 
         *live_extra* returns scalars sent live only (host samples TensorBoard
         never had); it is called only when live metrics are on.
@@ -70,7 +130,7 @@ class TrainingLogger:
         self.live.event(name, step, **data)
 
     def close(self) -> None:
-        """Flush and close TensorBoard; never raises, so it is safe in a ``finally``."""
+        """Close TensorBoard safely; never implicitly emit pending host metrics."""
         if self._tensorboard is None:
             return
         try:

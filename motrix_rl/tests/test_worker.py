@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 
-from motrix_rl.worker import Worker, WorkerHandle, WorkerPlacement, WorkerRuntime
+from motrix_rl.worker import Worker, WorkerError, WorkerHandle, WorkerPlacement, WorkerRuntime
 
 
 @dataclass
@@ -95,7 +95,7 @@ def test_worker_runtime_is_applied_before_task_and_does_not_change_parent(seed: 
             if handle.is_alive:
                 handle.terminate()
                 handle.join(timeout=5)
-            handle.process.close()
+            handle.close()
         results.close()
         results.join_thread()
 
@@ -184,3 +184,52 @@ def test_worker_without_log_path_keeps_default_stdio(tmp_path) -> None:
     handle = _QuietWorker(done).start(ctx, name="quiet", runtime=WorkerRuntime())
     handle.join(timeout=10)
     assert handle.exitcode == 0 and done.get(timeout=5) is True
+
+
+class _FailingWorker(Worker):
+    def run(self) -> None:
+        raise ValueError("large report " + "x" * 100_000 + " failure-tail")
+
+
+class _NativeExitWorker(Worker):
+    def run(self) -> None:
+        os._exit(7)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("task,expected", [(_FailingWorker, "failure-tail"), (_NativeExitWorker, "code 7")])
+def test_worker_failure_is_nonblocking_repeatable_and_bounded(task, expected, tmp_path) -> None:
+    handle = task().start(
+        mp.get_context("spawn"), name="failing", runtime=WorkerRuntime(log_path=tmp_path / "worker.log")
+    )
+    try:
+        handle.join(timeout=15)
+        assert not handle.is_alive  # even a large traceback cannot block the child send
+        for _ in range(2):
+            with pytest.raises(WorkerError, match=expected):
+                handle.check()
+        if task is _FailingWorker:
+            assert "large report" in (tmp_path / "worker.log").read_text()
+    finally:
+        if handle.is_alive:
+            handle.kill()
+            handle.join(5)
+        handle.close()
+        handle.close()
+
+
+def test_normal_exit_passes_health_check_and_close_releases_pipe() -> None:
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    handle = _ExampleWorker(queue, _WorkerConfig(42)).start(ctx)
+    try:
+        assert queue.get(timeout=10) == 42
+        handle.join(10)
+        handle.check()
+    finally:
+        if handle.is_alive:
+            handle.terminate()
+            handle.join(5)
+        handle.close()
+        handle.close()
+        queue.close()

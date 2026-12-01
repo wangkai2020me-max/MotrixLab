@@ -26,7 +26,6 @@ from motrix_rl.console.boot import BootWorker
 from motrix_rl.console.panel import TrainingPanelSession
 from motrix_rl.contracts import TrainerBase, TrainerContext
 from motrix_rl.device import resolve_default_device
-from motrix_rl.log.metric_window import MetricWindow
 from motrix_rl.log.python_logging import scoped_file_logging
 from motrix_rl.training_logger import TrainingLogger
 from motrix_rl.transport.ring import HostTransitionRing, RingCursors
@@ -55,21 +54,14 @@ from motrix_rl_appo.transport import (
 logger = logging.getLogger(__name__)
 
 
-def check_worker(worker: WorkerHandle, errors: Connection) -> None:
-    if errors.poll():
-        try:
-            message = errors.recv()
-        except EOFError:
-            message = None
-        if message is not None:
-            raise RuntimeError(f"APPO collector failed:\n{message}")
+def check_worker(worker: WorkerHandle) -> None:
+    worker.check()
     if not worker.is_alive:
         raise RuntimeError(f"APPO collector exited unexpectedly (exitcode={worker.exitcode})")
 
 
 def wait_ready(
     worker: WorkerHandle,
-    errors: Connection,
     ready: Connection,
     timeout: float,
     *,
@@ -77,7 +69,7 @@ def wait_ready(
 ) -> None:
     started = time.monotonic()
     while not ready.poll(0.01):
-        check_worker(worker, errors)
+        check_worker(worker)
         if on_wait is not None:
             on_wait()
         if time.monotonic() - started > timeout:
@@ -92,7 +84,7 @@ def stop_worker(worker: WorkerHandle) -> None:
     if worker.is_alive:
         worker.kill()
         worker.join(timeout=5)
-    worker.process.close()
+    worker.close()
 
 
 def rng_state() -> dict:
@@ -172,12 +164,15 @@ class AppoTrainer(TrainerBase):
             resources.callback(panel.close)
             log_dir = context.run_dir / "logs"
             resources.enter_context(scoped_file_logging("motrix_rl_appo", log_dir / "learner.log"))
-            training_log = TrainingLogger(context.run_dir, context.metrics)
+            training_log = TrainingLogger(
+                context.run_dir,
+                context.metrics,
+                interval=context.logging.interval,
+                initial_step=checkpoint["iteration"] if checkpoint else 0,
+                reductions={"Train/mean_reward": "mean", "Train/mean_episode_length": "mean"},
+            )
             resources.callback(training_log.close)
             stop = ctx.Event()
-            error_rx, error_tx = ctx.Pipe(duplex=False)
-            resources.callback(error_rx.close)
-            resources.callback(error_tx.close)
             startup_rx, startup_tx = ctx.Pipe()
             resources.callback(startup_rx.close)
             resources.callback(startup_tx.close)
@@ -208,7 +203,6 @@ class AppoTrainer(TrainerBase):
                     cfg,
                     str(collector_device),
                     stop,
-                    error_tx,
                     startup_tx,
                     metrics_queue,
                 ).start(
@@ -218,12 +212,10 @@ class AppoTrainer(TrainerBase):
                 )
                 resources.callback(stop_worker, worker)
                 resources.callback(stop.set)
-                error_tx.close()
                 startup_tx.close()
                 boot.message("waiting for collector environment metadata")
                 wait_ready(
                     worker,
-                    error_rx,
                     startup_rx,
                     cfg.worker_timeout,
                     on_wait=boot.refresh,
@@ -273,18 +265,12 @@ class AppoTrainer(TrainerBase):
                     initial_env_steps=learner.global_step,
                     total_iterations=cfg.max_iterations,
                 )
-                log_window = MetricWindow(
-                    training_log,
-                    interval=context.logging.interval,
-                    initial_step=learner.update_count,
-                    reductions={"Train/mean_reward": "mean", "Train/mean_episode_length": "mean"},
-                )
                 last_received = time.monotonic()
                 boot.start()
                 boot.message("waiting for first rollout chunk")
                 training_started = False
                 while learner.update_count < cfg.max_iterations:
-                    check_worker(worker, error_rx)
+                    check_worker(worker)
                     if not ring.has_next():
                         if time.monotonic() - last_received > cfg.worker_timeout:
                             raise TimeoutError(f"No APPO collector chunk for {cfg.worker_timeout}s")
@@ -301,7 +287,7 @@ class AppoTrainer(TrainerBase):
                     try:
                         record = metrics_queue.get(timeout=cfg.worker_timeout)
                     except Empty as exc:
-                        check_worker(worker, error_rx)
+                        check_worker(worker)
                         raise TimeoutError("Missing APPO collector metrics for published chunk") from exc
                     last_received = time.monotonic()
                     if not training_started:
@@ -323,7 +309,7 @@ class AppoTrainer(TrainerBase):
                         env_steps=learner.global_step,
                     )
                     record_chunk_metrics(
-                        log_window,
+                        training_log,
                         metrics,
                         record,
                         StageTimings(ingest_s, optimize_s, weight_publish_s, update_s),
@@ -332,7 +318,7 @@ class AppoTrainer(TrainerBase):
                         wall_s=time.monotonic() - started,
                     )
                     iteration = learner.update_count
-                    log_window.flush(iteration, env_steps=learner.global_step, force=iteration == cfg.max_iterations)
+                    training_log.flush(iteration, env_steps=learner.global_step, force=iteration == cfg.max_iterations)
                     if context.checkpoint.interval > 0 and iteration % context.checkpoint.interval == 0:
                         path = context.checkpoint_dir / f"checkpoint_{iteration}.pt"
                         self._save(learner, seed, path)
