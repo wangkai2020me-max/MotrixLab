@@ -26,6 +26,8 @@ from dataclasses import dataclass
 
 import torch
 
+from motrix_env_core.sim.effective_parameters import EffectiveParameterCache
+
 
 class SimWrite(abc.ABC):
     """Base of every declarative sim write op."""
@@ -271,6 +273,9 @@ class SimWriteCompiler(abc.ABC):
     backend SPI, not a consumer API.
     """
 
+    def __init__(self, *, effective_parameters: EffectiveParameterCache | None = None) -> None:
+        self._effective_parameters = effective_parameters
+
     def compile(
         self,
         writes: Mapping[str, SimWrite],
@@ -289,7 +294,17 @@ class SimWriteCompiler(abc.ABC):
         self._begin_compile()
         for name, write in writes.items():
             write.compile_with(self, name)
-        return self._build_program(reset=reset, forward_kinematics=forward_kinematics)
+        program = self._build_program(reset=reset, forward_kinematics=forward_kinematics)
+        invalidates = reset or any(
+            isinstance(
+                write,
+                (ActuatorKpWrite, ActuatorDampingWrite, GeomFrictionWrite, GeomSizeWrite, LinkMassWrite, LinkComWrite),
+            )
+            for write in writes.values()
+        )
+        if self._effective_parameters is not None and invalidates:
+            return _InvalidatingWriteProgram(program, self._effective_parameters)
+        return program
 
     def _begin_compile(self) -> None:
         """Reset per-compile accumulation before dispatch; default no-op."""
@@ -398,3 +413,20 @@ class WriteProgram(abc.ABC):
         ``env_ids`` selects rows; ``None`` means every row. Reset-before-write
         and derived-state refresh behavior are fixed when the program is compiled.
         """
+
+
+class _InvalidatingWriteProgram(WriteProgram):
+    """Parameter writes may partially apply even when native execution fails."""
+
+    def __init__(self, program: WriteProgram, cache: EffectiveParameterCache) -> None:
+        self._program = program
+        self._cache = cache
+
+    def buffer(self, name: str) -> torch.Tensor:
+        return self._program.buffer(name)
+
+    def execute(self, env_ids: torch.Tensor | None = None) -> None:
+        try:
+            self._program.execute(env_ids)
+        finally:
+            self._cache.invalidate(env_ids)

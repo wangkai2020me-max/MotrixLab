@@ -3,8 +3,10 @@
 
 """Typed SimWrite dispatch at the backend-neutral simulator boundary."""
 
-import numpy as np
+import pytest
+import torch
 
+from motrix_env_core.sim.effective_parameters import EffectiveParameterCache
 from motrix_env_core.sim.write import (
     ActuatorDampingWrite,
     ActuatorKpWrite,
@@ -26,31 +28,41 @@ from motrix_env_core.sim.write import (
     KinematicBodyRotationWrite,
     LinkComWrite,
     LinkMassWrite,
+    SimWrite,
     SimWriteCompiler,
     WriteProgram,
 )
 
 
 class _RecordingProgram(WriteProgram):
-    def buffer(self, name: str) -> np.ndarray:
-        raise NotImplementedError
+    def __init__(self) -> None:
+        self.values = torch.zeros(4, 1)
+        self.executions: list[torch.Tensor | None] = []
+        self.fail = False
 
-    def execute(self, env_ids: np.ndarray | None = None) -> None:
-        raise NotImplementedError
+    def buffer(self, name: str) -> torch.Tensor:
+        return self.values
+
+    def execute(self, env_ids: torch.Tensor | None = None) -> None:
+        self.executions.append(env_ids)
+        if self.fail:
+            raise RuntimeError("write partially applied")
 
 
 class _DispatchCompiler(SimWriteCompiler):
     """Record the typed hook every write dispatches to."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, effective_parameters: EffectiveParameterCache | None = None) -> None:
+        super().__init__(effective_parameters=effective_parameters)
         self.dispatched: list[str] = []
+        self.program = _RecordingProgram()
 
     def _begin_compile(self) -> None:
         self.dispatched = []
 
     def _build_program(self, *, reset: bool, forward_kinematics: bool) -> WriteProgram:
         del reset, forward_kinematics
-        return _RecordingProgram()
+        return self.program
 
     def compile_body_joint_position(self, name, write) -> None:
         del name, write
@@ -190,3 +202,51 @@ def test_compile_dispatches_every_write_in_order_and_builds_one_program() -> Non
 
     assert isinstance(program, WriteProgram)
     assert compiler.dispatched == ["joint_quaternion", "ctrl", "kinematic_body_rotation"]
+
+
+@pytest.mark.parametrize(
+    "write,reset,invalidates",
+    [
+        (ActuatorKpWrite(("actuator",)), False, True),
+        (ActuatorDampingWrite(("actuator",)), False, True),
+        (LinkMassWrite(("body",)), False, True),
+        (LinkComWrite(("body",)), False, True),
+        (GeomFrictionWrite(("geom",)), False, True),
+        (GeomSizeWrite(("geom",)), False, True),
+        (BodyPositionWrite(("body",)), True, True),
+        (BodyPositionWrite(("body",)), False, False),
+    ],
+)
+def test_compiled_writes_invalidate_only_changed_parameter_rows(
+    write: SimWrite, reset: bool, invalidates: bool
+) -> None:
+    cache = EffectiveParameterCache(4)
+    compiler = _DispatchCompiler(effective_parameters=cache)
+    program = compiler.compile({"write": write}, reset=reset)
+    torch.testing.assert_close(cache.generations, torch.zeros(4, dtype=torch.int64))
+    assert program.buffer("write") is compiler.program.values
+
+    ids = torch.tensor([3, 1], dtype=torch.int32)
+    program.execute(ids)
+    assert compiler.program.executions[-1] is ids
+    expected = torch.tensor([0, 1, 0, 1]) if invalidates else torch.zeros(4, dtype=torch.int64)
+    torch.testing.assert_close(cache.generations, expected)
+
+    program.execute()
+    assert compiler.program.executions[-1] is None
+    torch.testing.assert_close(cache.generations, expected + int(invalidates))
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_failed_parameter_write_or_reset_still_invalidates_selected_rows(reset: bool) -> None:
+    cache = EffectiveParameterCache(4)
+    compiler = _DispatchCompiler(effective_parameters=cache)
+    write = BodyPositionWrite(("body",)) if reset else ActuatorKpWrite(("actuator",))
+    program = compiler.compile({"write": write}, reset=reset)
+    compiler.program.fail = True
+    ids = torch.tensor([2])
+
+    with pytest.raises(RuntimeError, match="write partially applied"):
+        program.execute(ids)
+    assert compiler.program.executions[-1] is ids
+    torch.testing.assert_close(cache.generations, torch.tensor([0, 0, 1, 0]))

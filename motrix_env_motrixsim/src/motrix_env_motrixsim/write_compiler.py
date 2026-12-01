@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from motrixsim import write as mtx_write
 
+from motrix_env_core.sim.effective_parameters import EffectiveParameterCache
 from motrix_env_core.sim.write import (
     ActuatorDampingWrite,
     ActuatorKpWrite,
@@ -52,7 +53,14 @@ class MotrixSimWriteCompiler(SimWriteCompiler):
     forward-kinematics behavior are baked into the plan at compile time.
     """
 
-    def __init__(self, model: mtx.SceneModel, data: mtx.SceneData) -> None:
+    def __init__(
+        self,
+        model: mtx.SceneModel,
+        data: mtx.SceneData,
+        *,
+        effective_parameters: EffectiveParameterCache | None = None,
+    ) -> None:
+        super().__init__(effective_parameters=effective_parameters)
         self._model = model
         self._data = data
         self._pending: list[tuple[str, _CompiledWrite]] = []
@@ -77,7 +85,7 @@ class MotrixSimWriteCompiler(SimWriteCompiler):
             refresh_kinematics |= compiled.refresh_kinematics
         buffers: dict[str, torch.Tensor] = {}
         native_program = None
-        if native_fields:
+        if native_fields or reset:
             # Reset (restore defaults, then apply the writes) and the FK pass
             # are baked into the native plan at compile time.
             refresh = forward_kinematics and (reset or refresh_kinematics)
@@ -252,11 +260,21 @@ class MotrixSimWriteCompiler(SimWriteCompiler):
 
     def compile_actuator_kp(self, name: str, write: ActuatorKpWrite) -> None:
         self._targets(name, write.actuators, "actuator", _named_actuator)
-        self._pending.append((name, _CompiledWrite(native=mtx_write.ActuatorKpOverride(list(write.actuators)))))
+        self._pending.append(
+            (
+                name,
+                _CompiledWrite(native=mtx_write.ActuatorKpOverride(list(write.actuators))),
+            )
+        )
 
     def compile_actuator_damping(self, name: str, write: ActuatorDampingWrite) -> None:
         self._targets(name, write.actuators, "actuator", _named_actuator)
-        self._pending.append((name, _CompiledWrite(native=mtx_write.ActuatorDampingOverride(list(write.actuators)))))
+        self._pending.append(
+            (
+                name,
+                _CompiledWrite(native=mtx_write.ActuatorDampingOverride(list(write.actuators))),
+            )
+        )
 
     def compile_link_mass(self, name: str, write: LinkMassWrite) -> None:
         self._targets(name, write.links, "link", _named_link)
@@ -264,11 +282,21 @@ class MotrixSimWriteCompiler(SimWriteCompiler):
 
     def compile_link_com(self, name: str, write: LinkComWrite) -> None:
         self._targets(name, write.links, "link", _named_link)
-        self._pending.append((name, _CompiledWrite(native=mtx_write.LinkCenterOfMassOverride(list(write.links)))))
+        self._pending.append(
+            (
+                name,
+                _CompiledWrite(native=mtx_write.LinkCenterOfMassOverride(list(write.links))),
+            )
+        )
 
     def compile_geom_friction(self, name: str, write: GeomFrictionWrite) -> None:
         self._targets(name, write.geoms, "geom", _named_geom)
-        self._pending.append((name, _CompiledWrite(native=mtx_write.GeomFrictionOverride(list(write.geoms)))))
+        self._pending.append(
+            (
+                name,
+                _CompiledWrite(native=mtx_write.GeomFrictionOverride(list(write.geoms))),
+            )
+        )
 
     def compile_geom_size(self, name: str, write: GeomSizeWrite) -> None:
         geoms = self._targets(name, write.geoms, "geom", _named_geom)

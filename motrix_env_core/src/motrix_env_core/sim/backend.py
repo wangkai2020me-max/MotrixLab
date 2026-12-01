@@ -21,6 +21,7 @@ import torch
 
 from motrix_env_core.config import SimCfg
 from motrix_env_core.config.scene import SceneCfg
+from motrix_env_core.sim.effective_parameters import EffectiveParameterCache
 from motrix_env_core.sim.model import ModelQuery, SimModel, SimModelCompiler
 from motrix_env_core.sim.read import PhysicsReadProgram
 from motrix_env_core.sim.write import SimWrite, SimWriteCompiler, WriteProgram
@@ -130,7 +131,16 @@ class SimBackend(abc.ABC):
         feed the model compiler both of its inputs.
         """
         self._scene = scene
-        del sim, num_envs, render
+        self._effective_parameters = EffectiveParameterCache(num_envs)
+        del sim, render
+
+    def invalidate_effective_parameters(self, env_ids: torch.Tensor | None = None) -> None:
+        """Invalidate snapshots after parameter mutations outside compiled writes.
+
+        Compiled parameter writes and resets invalidate automatically. Existing
+        read views change only when their own read program executes again.
+        """
+        self._effective_parameters.invalidate(env_ids)
 
     @property
     @abc.abstractmethod

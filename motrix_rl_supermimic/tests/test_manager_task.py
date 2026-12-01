@@ -172,6 +172,29 @@ def make_task(world_state: WorldStateManager | None = None) -> ImaginedTask:
     return ImaginedTask(cfg.for_imagined(), "cpu")
 
 
+@pytest.mark.parametrize("kind", ["mixed", "nonflat", "goal_history"])
+def test_imagined_task_rejects_unsupported_temporal_layouts(kind: str) -> None:
+    cfg = replace(FixtureTaskCfg(), world_model_state={"state": _FixtureStateCfg(term=SimStateTerm(4))})
+    if kind == "mixed":
+
+        @configclass
+        class MixedPolicy(ManagerObservationGroupCfg):
+            current: ObservationTermCfg = _ObsCfg(size=2, fn=policy)
+            temporal: ObservationTermCfg = _ObsCfg(size=2, fn=policy, history_length=3)
+
+        cfg.observations["policy"] = MixedPolicy()
+        message = "multi-term history"
+    elif kind == "nonflat":
+        cfg.observations["policy"].task.history_length = 2
+        cfg.observations["policy"].task.flatten_history_dim = False
+        message = "flattened"
+    else:
+        cfg.observations["goal"].task.history_length = 2
+        message = "goal observation"
+    with pytest.raises(ValueError, match=message):
+        ImaginedTask(cfg.for_imagined(), "cpu")
+
+
 def test_runtime_slices_named_physical_inputs_and_preserves_all_gradients() -> None:
     class AgentTerm(SimViewTerm):
         pass

@@ -10,6 +10,18 @@ Manager task 的 query 来源（任务 `queries.data` 与 term 的 `SimDataQuery
 [Manager Task API](./task-authoring.md)；整体 simulator 边界见
 [Manager SimBackend](./sim-backend.md)。
 
+## 有效物理参数与名义模型参数
+
+`sim.model` 中的 `ModelQuery` 返回编译期名义参数；`sim.read` 中的 `ActuatorKpQuery`、`ActuatorDampingQuery`、`GeomFrictionQuery`、`LinkMassQuery`、`LinkCenterOfMassQuery` 返回逐环境实际有效参数，包括已生效override。同名model/data query必须从各自定义模块导入，不能混淆默认值与有效值。
+
+Observation factory可以把data query直接作为`ObsTerm`静态参数，由既有编译流程解析成稳定tensor视图；归一化基准在构造时从名义model query或明确配置取得。ResetTerm仅负责采样和写入，不作为其他manager的共享状态入口。MotrixSim缺少对应native compiled query时，由backend adapter通过公开参数getter填充预分配读arena，遵守full/partial execute和固定目标顺序；不是通过任务自己的采样缓存冒充实际值。Host getter不是native零拷贝：2048world每次回读62个对象约2.1ms，因此backend管理有效参数读缓存。backend实例持有逐world失效版本，编译出的读程序在自己的稳定arena中保存实际getter结果与已读版本；首次或dirty行读取时才回读，普通动力学step不使这些静态参数失效。
+
+Override写程序完成参数写入后使对应world失效；reset清除或重写参数同样失效。下次read从native读取**实际生效值**而非复制write输入，保留引擎拒绝非法值的语义。多读程序各自比较版本，不因一个程序刷新而掩盖其他程序尚未刷新；partial read只刷新选中dirty行，不改变未选行。直接使用native setter绕过backend时，调用方须显式通知backend失效。独立低层读程序未接入backend版本源时保持每次实时getter行为，不引入全局对象registry。
+
+Reset失效不等于缓存强行恢复名义值：MotrixSim1.0实测reset会恢复摩擦/质量/COM，但保留KP/KD覆盖，因此缓存统一在reset后回读native，不能用名义值覆盖它。任务若需固定world startup参数仍按reset write明确回写。
+
+2048world实际Hand2默认62getter微基准（同实例、顺序运行300次）：live每次约1.611ms，缓存clean读取约0.00179ms，输出一致；首次/dirty回读仍付getter成本。此数值仅是参数读程序，不代表整环境或训练吞吐提升同样倍数。
+
 ## 1. 数据流与责任
 
 ```text

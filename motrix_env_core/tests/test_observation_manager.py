@@ -5,12 +5,23 @@ import pytest
 import torch
 
 from motrix_env_core.array.env import EnvObs
-from motrix_env_core.manager.observations import ObservationGroupEntry, ObservationManager
+from motrix_env_core.manager.observations import (
+    ObservationGroupEntry,
+    ObservationManager,
+    ObservationTermEntry,
+    ObsTerm,
+)
 
 
-@pytest.mark.parametrize("history_length", [1, 3])
+def _unused_observe() -> None:
+    pass
+
+
+@pytest.mark.parametrize("history_length", [0, 1, 3])
 def test_observation_manager_owns_commit_reset_and_preview(history_length: int) -> None:
-    manager = ObservationManager({"policy": ObservationGroupEntry("policy", (), 2, history_length)}, 2)
+    term = ObservationTermEntry("state", ObsTerm(2, _unused_observe), 2, history_length)
+    manager = ObservationManager({"policy": ObservationGroupEntry("policy", (term,), 2)}, 2)
+    history_length = max(1, history_length)
     source = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     evaluations = 0
 

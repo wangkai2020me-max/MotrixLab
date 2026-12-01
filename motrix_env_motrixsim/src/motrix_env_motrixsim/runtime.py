@@ -364,17 +364,18 @@ class MotrixSimBackend(SimBackend):
         super().__init__(scene, sim, num_envs, render=render)
         self._model: mtx.SceneModel = MotrixSimSceneCompiler().compile(scene, sim, render=render)
         self._data: mtx.SceneData = mtx.SceneData(self._model, batch=[num_envs])
-        self._num_envs = num_envs
         self._step_status = np.zeros(num_envs, dtype=np.int32)
         self._model_compiler = MotrixSimModelCompiler(self._model)
-        self._write_compiler = MotrixSimWriteCompiler(self._model, self._data)
+        self._write_compiler = MotrixSimWriteCompiler(
+            self._model, self._data, effective_parameters=self._effective_parameters
+        )
 
     @property
     def model_compiler(self) -> SimModelCompiler:
         return self._model_compiler
 
     def compile_reads(self, queries: Mapping[str, SimDataQuery]) -> PhysicsReadProgram:
-        return compile_read_program(self._model, self._data, queries)
+        return compile_read_program(self._model, self._data, queries, effective_parameters=self._effective_parameters)
 
     @property
     def num_dof_pos(self) -> int:
