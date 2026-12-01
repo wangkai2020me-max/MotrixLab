@@ -18,6 +18,7 @@ import torch
 
 from motrix_env_core import registry as env_registry
 from motrix_env_core.array.env import ArrayEnv
+from motrix_rl.collector_stats import CollectorStatsTracker
 from motrix_rl.transport.common import bind_flat_params
 from motrix_rl.transport.gpu_ipc_ring import GpuIpcTransitionRing
 from motrix_rl.transport.ring import HostTransitionRing
@@ -57,6 +58,13 @@ def publish_chunk(
 
 @dataclass(frozen=True)
 class CollectorMetrics:
+    """Per-chunk sideband reported through the metrics queue.
+
+    ``returns``/``lengths`` are raw completed-episode statistics accumulated
+    from unmodified rewards, before any timeout bootstrap reaches the chunk;
+    consumers must not recompute them from the chunk's rewards.
+    """
+
     returns: list[float]
     lengths: list[int]
     latency_s: float
@@ -86,8 +94,9 @@ class ChunkCollector:
         self.state = env.initialize()
         self.env_device = self.state.obs.policy.device
         self._warned_timeout_approximation = False
-        self.returns = torch.zeros(env.num_envs, device=self.env_device)
-        self.lengths = torch.zeros(env.num_envs, dtype=torch.long, device=self.env_device)
+        self.stats = CollectorStatsTracker(
+            0, num_envs=env.num_envs, device=self.env_device, collect_episode_deltas=True
+        )
         spec = env.observation_spec
         self.dims = CollectorMetadata(
             spec.policy.space.shape[0],
@@ -130,8 +139,6 @@ class ChunkCollector:
         before collecting again and overwriting this carrier.
         """
         chunk = self._storage
-        returns: list[float] = []
-        lengths: list[int] = []
         for step in range(self.cfg.rollout_steps):
             obs = self.state.obs.policy.to(self.device)
             self._copy_observation("obs", obs, self.dims.obs_history, step)
@@ -171,18 +178,16 @@ class ChunkCollector:
                         raise RuntimeError("APPO final observations do not cover all timeout rows")
                     values = self.critic(final.obs.value_or_policy[selected].to(self.device))
                 reward[ids] += self.cfg.algorithm.gamma * values
-            self.returns += state.reward
-            self.lengths += 1
             done = state.done
-            returns.extend(self.returns[done].cpu().tolist())
-            lengths.extend(self.lengths[done].cpu().tolist())
-            self.returns[done] = 0
-            self.lengths[done] = 0
+            self.stats.record_step(state.reward, done, reward_terms={}, metrics={})
             chunk["rewards"][:, step].copy_(reward)
             chunk["dones"][:, step].copy_(done)
             self.state = state
         chunk["last_critic_obs"].copy_(self.state.obs.value_or_policy)
-        return chunk, returns, lengths, self.state.process_metrics()
+        env_metrics = self.state.process_metrics()
+        self.stats.set_env_metrics(env_metrics)
+        episodes = self.stats.take_episodes()
+        return chunk, list(episodes.returns), list(episodes.lengths), env_metrics
 
 
 @dataclass(frozen=True)

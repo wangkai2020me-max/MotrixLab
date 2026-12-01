@@ -17,33 +17,30 @@ Build helpers (``build_env`` / ``build_agent``) are shared with the single-proce
 from __future__ import annotations
 
 import logging
-import os
 import random
 import sys
 import time
 import traceback
-from contextlib import contextmanager
 from multiprocessing.queues import Queue
 from pathlib import Path
 from queue import Empty, Full
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
-
-if TYPE_CHECKING:
-    from torch.utils.tensorboard import SummaryWriter
 
 from motrix_env_core.observations import ObservationSpec
 from motrix_env_core.registry import EnvBuildSpec
 from motrix_env_core.renderer import RenderConfig
 from motrix_rl import checkpoints
+from motrix_rl.console.data import TimingWindow
 from motrix_rl.device import resolve_default_device
+from motrix_rl.log.process_logging import configure_process_logging
+from motrix_rl.log.schedule import StepLogSchedule
 from motrix_rl.numa import apply_binding, pin_worker_cpus, resolve_worker_cpus
 from motrix_rl_builtin.fastsac.agent import FastSacAgent
 from motrix_rl_builtin.fastsac.async_impl.collector import Collector
 from motrix_rl_builtin.fastsac.async_impl.learner import CollectorEndpoint, Learner
-from motrix_rl_builtin.fastsac.async_impl.stats import timing_mean
 from motrix_rl_builtin.fastsac.async_impl.transport import (
     Control,
     FinalObsStorage,
@@ -123,7 +120,6 @@ def build_agent(
     device: torch.device,
     action_scale: torch.Tensor | None,
     action_bias: torch.Tensor | None,
-    writer: SummaryWriter | None = None,
     world_size: int = 1,
     final_obs_bootstrap: bool = False,
     observation_spec: ObservationSpec | None = None,
@@ -132,8 +128,7 @@ def build_agent(
 
     ``dims`` is ``(obs_dim, critic_obs_dim, act_dim)``. ``action_scale`` /
     ``action_bias`` map the tanh-squashed policy output to the env action
-    range (``None`` = identity). ``writer`` is the parent-created
-    TensorBoard writer; ``world_size`` is the DDP learner-rank count.
+    range (``None`` = identity). ``world_size`` is the DDP learner-rank count.
     ``final_obs_bootstrap`` enables the replay buffer's terminal-observation
     storage for time-limit-truncated bootstrapping.
     """
@@ -147,7 +142,6 @@ def build_agent(
         device=device,
         action_scale=action_scale,
         action_bias=action_bias,
-        writer=writer,
         world_size=world_size,
         final_obs_bootstrap=final_obs_bootstrap,
         observation_spec=observation_spec,
@@ -173,56 +167,6 @@ def _install_graceful_sigint(control: Control) -> None:
         signal.signal(signal.SIGINT, _handler)
     except ValueError:  # not on the main thread (defensive; workers are processes)
         pass
-
-
-@contextmanager
-def inherit_log_stdio(log_file: Path):
-    """Parent-side spawn guard: point fd 1/2 at the worker's log file while starting it.
-
-    Spawn children inherit the parent's terminal fds and re-import
-    torch/simulator modules BEFORE their entry function runs
-    (``_configure_process_logging``), so import-time prints (library banners,
-    profiler messages, warnings) would land raw on the shared terminal and
-    jitter the parent's live panel. Holding the log file on fd 1/2 across
-    ``Process.start()`` makes the child inherit it from its first
-    instruction; the parent's own fds are restored immediately afterwards.
-    """
-    log_fd = os.open(str(log_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    saved_stdout, saved_stderr = os.dup(1), os.dup(2)
-    try:
-        os.dup2(log_fd, 1)
-        os.dup2(log_fd, 2)
-        yield
-    finally:
-        os.dup2(saved_stdout, 1)
-        os.dup2(saved_stderr, 2)
-        os.close(saved_stdout)
-        os.close(saved_stderr)
-        os.close(log_fd)
-
-
-def _configure_process_logging(log_file: Path) -> None:
-    """Route worker logs (e.g. manager env startup) to a file, not the terminal.
-
-    The parent renders the live panel on the shared terminal; raw worker log
-    bytes would tear the rich Live frames apart. Startup records stay
-    inspectable under the run's ``logs/`` directory; errors additionally
-    travel the error-queue channel as before.
-    """
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        filename=str(log_file),
-        filemode="a",
-        force=True,
-    )
-    # Hard hat: dup the log file onto stdout/stderr so C-level output
-    # (third-party import banners, library warnings) can never reach the
-    # shared terminal and tear the parent's Rich panel.
-    log_fd = os.open(str(log_file), os.O_WRONLY | os.O_CREAT | os.O_APPEND)
-    os.dup2(log_fd, 1)
-    os.dup2(log_fd, 2)
-    os.close(log_fd)
 
 
 def run_collector_process(
@@ -254,7 +198,7 @@ def run_collector_process(
     try:
         log_dir = Path(run_dir) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
-        _configure_process_logging(log_dir / f"collector{collector_id}.log")
+        configure_process_logging(log_dir / f"collector{collector_id}.log")
         # Bind before any env / staging allocation: the memory policy only
         # affects future pages, so this must be the first thing the worker does.
         # The binding itself was decided by the parent topology pass.
@@ -416,7 +360,7 @@ def run_learner_process(
     _install_graceful_sigint(control)
     _learner_log_dir = Path(run_dir) / "logs"
     _learner_log_dir.mkdir(parents=True, exist_ok=True)
-    _configure_process_logging(_learner_log_dir / (f"learner{rank}.log" if num_learners > 1 else "learner.log"))
+    configure_process_logging(_learner_log_dir / (f"learner{rank}.log" if num_learners > 1 else "learner.log"))
     try:
         apply_binding(f"learner[{rank}]" if num_learners > 1 else "learner", learner_numa_node, learner_cpus)
         set_seed(None if seed is None else seed + rank)
@@ -541,26 +485,16 @@ def run_learner_process(
         # tens of seconds; timing from this point would bill that startup wait
         # to elapsed and the first window's rates. The anchor moves to the
         # first ingested collector batch below.
-        start_time = time.time()
+        start_time = time.monotonic()
         start_anchored = False
         last_log_time = start_time
-        last_log_step = resume_step
         train_started = False
-        # First payload goes out immediately (step 0) so the parent's panel
-        # quiescence gate opens as soon as collectors take their first steps,
-        # instead of after a silent full log window; resume keeps window
-        # alignment.
-        if logging_interval > 0 and resume_step:
-            next_log = ((resume_step // logging_interval) + 1) * logging_interval
-        else:
-            next_log = 0
+        first_payload = True
+        log_schedule = StepLogSchedule(logging_interval, initial_step=resume_step)
         next_save = ((resume_step // save_interval) + 1) * save_interval if save_interval > 0 else 0
-        t_learn_win = 0.0  # wall-clock spent in learner train calls this log window
-        learner_train_samples_ms: list[float] = []
-        learner_drain_samples_ms: list[float] = []
-        learner_breakdown_samples_ms: dict[str, list[float]] = {}
-        learner_ring_wait_samples_ms: list[float] = []
-        learner_gate_wait_samples_ms: list[float] = []
+        timing = TimingWindow()
+        phase_keys: set[str] = set()
+        breakdown_keys: set[str] = set()
         last_checkpoint_path: str | None = None
         # The parent process renders the panel and writes TensorBoard: this
         # worker ships one compact payload per log window (all learner ranks
@@ -591,10 +525,11 @@ def run_learner_process(
             ingested = learner.drain()
             if ingested:
                 if not start_anchored:
-                    start_time = time.time()
+                    start_time = time.monotonic()
                     last_log_time = start_time
                     start_anchored = True
-                learner_drain_samples_ms.append((time.perf_counter() - t_drain) * 1000.0)
+                timing.add("drain", time.perf_counter() - t_drain)
+                phase_keys.add("drain")
             t_l = time.perf_counter()
             # One decision path for both topologies: updates are gated on the
             # global progress basis (identical on every DDP rank; the single
@@ -604,14 +539,15 @@ def run_learner_process(
             if trained:
                 train_started = True
                 elapsed_learn_s = time.perf_counter() - t_l
-                t_learn_win += elapsed_learn_s
-                learner_train_samples_ms.append(elapsed_learn_s * 1000.0)
+                timing.add("train", elapsed_learn_s)
                 # Keep the raw total cost of one agent.update(n) call. The
                 # timing tree uses total-cost semantics, not per-gradient-step
                 # normalization.
                 for key, value in learner.agent._last_update_timing_ms.items():
-                    learner_breakdown_samples_ms.setdefault(key, []).append(value)
-                learner_breakdown_samples_ms.setdefault("publish", []).append(learner._last_publish_ms)
+                    timing.add(f"update.{key}", value / 1000.0)
+                    breakdown_keys.add(key)
+                timing.add("update.publish", learner._last_publish_ms / 1000.0)
+                breakdown_keys.add("publish")
             else:
                 # warmup or starved: avoid a hot spin.
                 t_idle = time.perf_counter()
@@ -619,17 +555,18 @@ def run_learner_process(
                 idle_ms = (time.perf_counter() - t_idle) * 1000.0
                 if ingested == 0:
                     # No ring slot was available: learner is waiting for collector data.
-                    learner_ring_wait_samples_ms.append(idle_ms)
+                    timing.add("ring wait", idle_ms / 1000.0)
+                    phase_keys.add("ring wait")
                 else:
                     # Data arrived, but replay/batch readiness still gated training.
-                    learner_gate_wait_samples_ms.append(idle_ms)
-            if step >= next_log or first_update:
+                    timing.add("gate wait", idle_ms / 1000.0)
+                    phase_keys.add("gate wait")
+            if first_payload or log_schedule.due(step) or first_update:
                 # Publish first-update completion immediately: the startup
                 # handoff must not wait an entire user logging interval.
                 # One compact payload per log window to the parent (panel +
                 # TensorBoard live there; see train.py). All ranks send.
-                now = time.time()
-                sps = (step - last_log_step) * num_envs / max(now - last_log_time, 1e-6)
+                now = time.monotonic()
                 warming = step < agent.cfg.learning_starts
                 metrics_log = None
                 if train_started and not warming:
@@ -639,15 +576,11 @@ def run_learner_process(
                     # meter logging. train_started just gates "training
                     # started".
                     metrics_log = learner.agent.window_metrics.stats_and_reset()
-                learn_pct = 100.0 * t_learn_win / max(now - last_log_time, 1e-9)
-                learner_items: dict[str, Any] = {}
-                if learner_drain_samples_ms:
-                    learner_items["drain"] = timing_mean(learner_drain_samples_ms)
-                if learner_ring_wait_samples_ms:
-                    learner_items["ring wait"] = timing_mean(learner_ring_wait_samples_ms)
-                if learner_gate_wait_samples_ms:
-                    learner_items["gate wait"] = timing_mean(learner_gate_wait_samples_ms)
-                update_items = {key: timing_mean(values) for key, values in learner_breakdown_samples_ms.items()}
+                learn_pct = 100.0 * timing.total_seconds("train") / max(now - last_log_time, 1e-9)
+                learner_items: dict[str, Any] = {
+                    key: timing.mean_ms(key) for key in ("drain", "ring wait", "gate wait") if key in phase_keys
+                }
+                update_items = {key: timing.mean_ms(f"update.{key}") for key in sorted(breakdown_keys)}
                 if update_items:
                     # publish is a child stage of the learner update in the
                     # panel, so include it in the displayed update total too.
@@ -656,13 +589,10 @@ def run_learner_process(
                     learner_items["update"] = update_items
                 payload = {
                     "rank": rank,
-                    "step": step,
-                    "sps": sps,
                     "updates": learner.update_idx,
                     "training_started": train_started,
                     "metrics": metrics_log,
-                    "warming": warming,
-                    "learn_ms": timing_mean(learner_train_samples_ms) if learner_train_samples_ms else 0.0,
+                    "learn_ms": timing.mean_ms("train"),
                     "learn_pct": learn_pct,
                     "learner_timing": learner_items,
                     "buffer_size": agent.rb.num_stored * agent.num_envs,
@@ -680,16 +610,12 @@ def run_learner_process(
                     learner_data_queue.put_nowait(payload)
                 except Full:
                     pass
-                last_log_time, last_log_step = now, step
-                t_learn_win = 0.0
-                learner_train_samples_ms = []
-                learner_drain_samples_ms = []
-                learner_breakdown_samples_ms = {}
-                learner_ring_wait_samples_ms = []
-                learner_gate_wait_samples_ms = []
-                # Recompute the window edge (not +=) so the immediate first
-                # payload cannot shift every later window off the interval.
-                next_log = ((step // logging_interval) + 1) * logging_interval if logging_interval > 0 else 0
+                last_log_time = now
+                first_payload = False
+                timing.reset()
+                phase_keys.clear()
+                breakdown_keys.clear()
+                log_schedule.mark_logged(step)
 
             if is_primary and save_interval > 0 and step >= next_save and step > 0:
                 agent.global_step = step

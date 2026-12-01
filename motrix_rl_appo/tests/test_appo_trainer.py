@@ -49,8 +49,10 @@ def test_startup_timeout_and_clean_exit_are_reported() -> None:
     errors, error_tx = ctx.Pipe(duplex=False)
     startup, startup_tx = ctx.Pipe()
     try:
+        waiting = []
         with pytest.raises(TimeoutError, match="startup metadata"):
-            wait_ready(FakeWorker(), errors, startup, timeout=0.001)
+            wait_ready(FakeWorker(), errors, startup, timeout=0.001, on_wait=lambda: waiting.append(True))
+        assert waiting  # startup polling offers a log refresh without weakening the timeout
         with pytest.raises(RuntimeError, match="unexpectedly"):
             check_worker(FakeWorker(alive=False), errors)
         error_tx.send("original traceback")
@@ -114,6 +116,15 @@ def test_real_cartpole_spawn_resume_and_deterministic_play(tmp_path, monkeypatch
     from motrix_env_core.renderer import RenderConfig
     from motrix_rl_appo import trainer as trainer_module
 
+    forced_updates = []
+    refresh = trainer_module.AppoConsole.refresh
+
+    def capture_refresh(self, *, iteration: int, env_steps: int, force: bool = False) -> None:
+        if force:
+            forced_updates.append((iteration, env_steps))
+        refresh(self, iteration=iteration, env_steps=env_steps, force=force)
+
+    monkeypatch.setattr(trainer_module.AppoConsole, "refresh", capture_refresh)
     cfg = AppoCfg(
         actor=NetworkCfg(hidden_dims=[8]),
         critic=NetworkCfg(hidden_dims=[8]),
@@ -148,6 +159,7 @@ def test_real_cartpole_spawn_resume_and_deterministic_play(tmp_path, monkeypatch
     AppoTrainer(context=replace(context, resume_from=str(final))).train()
     saved = torch.load(final, weights_only=False)
     assert saved["iteration"] == 3 and saved["learner"]["global_step"] == 12
+    assert forced_updates == [(2, 8), (3, 12)]
 
     class OneStepRenderer:
         def __init__(self) -> None:
@@ -231,6 +243,69 @@ def test_real_go2_timeout_hook_and_collector_bootstrap() -> None:
     owned = final.obs.value.clone()
     env.step(torch.zeros((2, env.action_space.shape[0])))
     torch.testing.assert_close(final.obs.value, owned)
+
+
+def test_cleanup_failure_still_closes_logging_and_panel(tmp_path, monkeypatch) -> None:
+    import logging
+
+    from motrix_rl_appo import trainer as trainer_module
+
+    closed = []
+
+    class Panel:
+        def boot_panel(self, workers):
+            return self
+
+        def message(self, text):
+            pass
+
+        def refresh(self):
+            pass
+
+        def close(self):
+            closed.append("panel")
+
+    class Log:
+        def __init__(self, run_dir, metrics):
+            pass
+
+        def close(self):
+            closed.append("training_log")
+
+    def fail_startup(*args, **kwargs):
+        raise ValueError("startup failed")
+
+    def fail_cleanup(worker):
+        raise RuntimeError("worker cleanup failed")
+
+    monkeypatch.setattr(trainer_module.TrainingPanelSession, "open", lambda **kwargs: Panel())
+    monkeypatch.setattr(trainer_module, "TrainingLogger", Log)
+    monkeypatch.setattr(trainer_module.CollectorWorker, "start", lambda *args, **kwargs: FakeWorker())
+    monkeypatch.setattr(trainer_module, "wait_ready", fail_startup)
+    monkeypatch.setattr(trainer_module, "stop_worker", fail_cleanup)
+    namespace = logging.getLogger("motrix_rl_appo")
+    original = (namespace.handlers[:], namespace.level, namespace.propagate)
+    cfg = AppoCfg(device="cpu", collector_device="cpu")
+    context = TrainerContext(
+        None,
+        "fake",
+        tmp_path,
+        tmp_path / "checkpoints",
+        None,
+        "pt",
+        2,
+        1,
+        4,
+        cfg,
+        LoggingConfig("tensorboard", 1),
+        CheckpointConfig(1),
+    )
+    with pytest.raises(RuntimeError, match="worker cleanup failed"):
+        AppoTrainer(context=context).train()
+    assert closed == ["training_log", "panel"]
+    assert (namespace.handlers, namespace.level, namespace.propagate) == original
+    text = (tmp_path / "logs" / "learner.log").read_text()
+    assert "Traceback (most recent call last)" in text and "ValueError: startup failed" in text
 
 
 def test_rng_roundtrip() -> None:

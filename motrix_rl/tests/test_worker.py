@@ -133,3 +133,54 @@ def test_slotted_worker_spawn_preserves_state() -> None:
 
     assert handle.exitcode == 0
     assert result_queue.get(timeout=2) == 42
+
+
+class _NoisyWorker(Worker):
+    """Write through every layer that could reach a parent-owned terminal."""
+
+    def __init__(self, log_path, done) -> None:
+        self.log_path = log_path
+        self.done = done
+
+    def run(self) -> None:
+        import logging
+        import os
+        import sys
+
+        print("python stdout line")
+        sys.stderr.write("python stderr line\n")
+        os.write(1, b"native fd1 line\n")
+        logging.getLogger("noisy").info("logging line")
+        self.done.put(str(self.log_path.read_text()))
+
+
+def test_worker_log_path_captures_stdio_logging_and_restores_parent(tmp_path) -> None:
+    ctx = mp.get_context("fork")
+    done = ctx.Queue()
+    log_path = tmp_path / "collector.log"
+    handle = _NoisyWorker(log_path, done).start(ctx, name="noisy", runtime=WorkerRuntime(log_path=log_path))
+    handle.join(timeout=10)
+    assert handle.exitcode == 0
+    text = done.get(timeout=5)
+    assert "python stdout line" in text
+    assert "python stderr line" in text
+    assert "native fd1 line" in text
+    assert "logging line" in text
+    # The parent's fds must be back on the captured pipes after start().
+    assert os.dup2(1, 1) == 1
+
+
+def test_worker_without_log_path_keeps_default_stdio(tmp_path) -> None:
+    ctx = mp.get_context("fork")
+    done = ctx.Queue()
+
+    class _QuietWorker(Worker):
+        def __init__(self, done) -> None:
+            self.done = done
+
+        def run(self) -> None:
+            self.done.put(True)
+
+    handle = _QuietWorker(done).start(ctx, name="quiet", runtime=WorkerRuntime())
+    handle.join(timeout=10)
+    assert handle.exitcode == 0 and done.get(timeout=5) is True

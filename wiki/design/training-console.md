@@ -1,0 +1,188 @@
+# 通用训练终端与 APPO 接入设计
+
+## 摘要
+
+为 [issue #199](https://github.com/Motphys/MotrixLab/issues/199) 提供共享训练终端方案：复用 `motrix_rl.console` 的会话、三视图与聚合工具，在框架层补齐恢复训练计时、缺失值、存储单位、刷新前节流、启动状态及 worker 日志隔离；APPO 只负责自身指标映射和主循环接入。
+
+本文描述已实现的首版方案。第一期支持单 collector、父进程 learner，不引入监控线程，不改变算法、transport 协议、训练预算、checkpoint 格式或 TensorBoard/live-metrics 输出语义。算法及数据所有权见 [APPO 设计](./appo.md)，外部指标协议见 [Live Metrics 设计](./live-metrics.md)。
+
+## 1. 结构与所有权
+
+```text
+APPO collector ── 现有 chunk + CollectorMetrics ──> APPO trainer（父进程 learner）
+                                                      │
+                                          APPO 指标映射与显示窗口
+                                                      │
+                                           TrainingPanelStats
+                                                      │
+                              motrix_rl.console.TrainingPanelSession
+                                        ├─ TTY：Overview / Timing / System
+                                        └─ 非 TTY：节流纯文本快照
+
+APPO trainer ── 原有 logging.interval 分支 ──> TensorBoard / live metrics
+worker stdout / stderr / logging / warnings ──> run_dir/logs/collector.log
+worker failure ── 原有 error pipe ──> 父进程异常与日志路径
+```
+
+- `motrix_rl.console` 拥有渲染、刷新策略、终端输入和恢复，不认识 learner、chunk、Torch tensor 或算法配置。
+- `EpisodeWindow`、`RateTracker`、`TimingWindow` 保持普通 Python 数据工具；算法侧决定计数和观测边界。
+- APPO trainer 持有显示窗口和最后一份 learner metrics，每个已消费 chunk 只登记一次。共享 sampler 在显示到期时调用，不在每个 update 调用。
+- worker 输出隔离属于 `motrix_rl` 的进程运行机制，不属于 console，也不要求 worker 依赖 Rich。
+- APPO 不导入 builtin。启动状态表与日志尾部归共享 console；FastSAC 的 stats source/aggregator、启动 barrier、readiness gate 和监控循环仍归算法实现。
+
+## 2. 共享 console 的最小补齐
+
+### 2.1 数据契约
+
+扩展现有 `TrainingPanelStats`，不另建平行 snapshot/event 协议：
+
+| 数据 | 契约 |
+| --- | --- |
+| `iteration` / `total_iterations` | 累计进度；APPO 分别为 learner update count 与 max iterations |
+| `initial_iteration` | 本次调用恢复后的起始进度，fresh run 为 0；供累计平均速率与 ETA 使用 |
+| throughput 标签 | 速率单位固定显示 `env-steps/s`；consumed 口径由 steps 行的 `env-steps (consumed)` 标注表达，不把 learner consumed 描述为 collector sampled |
+| episode mean | 接受 `None` 并渲染为 `n/a`；已有调用方使用的非有限占位值也渲染为不可用，而不是有效的 0 |
+| `episodes` | 明确累计范围；APPO 为本次调用中随已消费 chunk 收到的完成 episode 数；TTY 与纯文本都显示 |
+| timing group total | 允许对分组显式给出分母或无分母，避免只靠 collector/learner 字符串前缀推断比例 |
+
+总环境步数与 episode 数要出现在概览和纯文本中，不能只放在隐藏的 timing diagnostics 中。非 TTY 同样显示最后成功的 checkpoint 路径。
+
+恢复后的平均更新速率与 ETA：
+
+```text
+updates_this_invocation = iteration - initial_iteration
+average_update_rate = updates_this_invocation / training_elapsed
+ETA = max(total_iterations - iteration, 0) / average_update_rate
+```
+
+没有正的可用速率时显示 `n/a`，训练完成时 ETA 为 0。滚动 FPS 与滚动 updates/s 使用 `RateTracker`，不以恢复前的历史计数除以本次耗时。共享 renderer 的迭代速率 fallback 也必须使用本次调用增量。
+
+不把 APPO 数据硬塞成 replay buffer。共享 renderer 必须在两种输出模式中尊重标签和单位；没有 storage 的算法可以不显示该行，但本期不增加 storage registry。
+
+### 2.2 刷新策略
+
+在 `TrainingPanelSession` 增加公开的到期判断（例如 `due()`），由 `TrainingPanelSession.boot_panel(workers)` 绑定 worker 列表并返回 `BootPanelView` 阶段句柄。 统一管理 monotonic deadline。只有到期时，算法侧才生成快照、计算显示窗口、采样系统信息并 `submit()`；不能先做昂贵采样，再依赖 `submit()` 丢弃输出。
+
+- 默认沿用秒级刷新；不新增算法专属的刷新配置体系。
+- update 完成、等待 ring 数据的轮询、启动等待的轮询都是协作式刷新机会，和 `logging.interval` 无关。
+- 每次刷新推进 deadline，不因训练较慢而补发一串历史帧。
+- 周期 checkpoint 成功、最终保存成功和退出允许强制刷新；强制刷新可复用最近系统样本，不必额外探测 GPU。
+- 无后台刷新线程时，单次长 learner update、compile/capture 或阻塞第三方调用期间无法保证秒级重绘。调用前显示阶段消息，返回后立即检查刷新；不为 UI 插入 CUDA 同步或拆分算法执行。
+- 等待期间可重新观测当前计数，使 rate 窗口反映停顿；不得再次登记 episode 或 timing 样本。
+
+### 2.3 启动状态与生命周期
+
+`BootWorker` 只携带 spawn 时固定的事实：`name` 和可选 `log_path`。共享 `BootPanel` 是纯渲染器，负责状态表、日志尾部和固定尺寸布局，不创建 Console/Live，不判断进程健康或启动完成。
+
+`TrainingPanelSession.boot_panel(workers)` 绑定 worker 列表并返回 `BootPanelView` 阶段句柄。输入按类别划分：构造参数是 spawn 固定的结构（worker 身份与日志路径）；`mark_ready(*names)` 与 `start()` 是单调状态事件（就绪集合、barrier 释放）；`message(text)` 覆盖式更新阶段行；`refresh()` 按会话节奏重绘使日志尾部滚动。行内状态由渲染器从记录的事实派生。同一个 session/Live 展示启动画面；TTY 事件立即重绘，非 TTY 仅打印事件本身。`submit()` 切换为训练画面并让句柄退役，session 统一关闭终端资源。启动不构造假的 TrainingPanelStats，也不把算法的 barrier、超时或启动阶段枚举放进框架。保存成功经 `checkpoint(path)` 在训练帧显示；收尾阶段不提供独立消息 API，最终帧定格于 close。
+
+FastSAC 与 APPO 各自生成 worker 快照并控制启动到训练的切换；FastSAC 保留 ready barrier 和首份统计 gate。APPO 在现有等待轮询中刷新 collector 日志，阻塞 learner 构造期间不引入刷新线程。
+
+APPO 的父进程就是 learner 进程：trainer 使用框架 `scoped_file_logging` 将 `motrix_rl_appo` 命名空间及其正常传播的子 logger 写入 `run_dir/logs/learner.log`，不向父终端重复传播；这只路由 Python logging，不拦截 stdout/native 输出。作用域退出恢复 handler/level/propagate，借用 handler 不关闭。异常写入文件后继续向外传播，ExitStack 保证即使 worker 清理失败仍关闭日志和面板。boot panel 展示 learner 状态行和日志窗格；最终训练统计强制刷新后才报告保存通知。
+
+APPO 阶段由 trainer 直接报告：加载 checkpoint、启动 collector/等待环境信息、构造并恢复 learner、建立 transport/发布初始权重、等待首个 chunk、训练、保存、停止。第一次可能触发编译/捕获的更新前显示提示；不实现精细 compile/capture 进度。
+
+`TrainingPanelSession.boot_panel(workers)` 绑定 worker 列表并返回 `BootPanelView` 阶段句柄。 在启动 collector 前打开，由上下文管理器或 ExitStack 保证覆盖正常结束、异常、启动失败及 Ctrl+C。清理 worker、writer、pipe、queue 的单项失败不能跳过终端恢复；不吞掉原始训练错误。退出阶段显示停止状态，最终关闭 Live 后再向外传播异常与 traceback。不为 console 安装全局信号处理器。
+
+`checkpoint(path)` 仅在文件保存和 manifest 登记均成功后调用；保留现有会话记住最近 checkpoint 的行为。保存失败不得显示成功通知；没有有效训练帧时也应能显示保存消息。
+
+## 3. APPO 指标映射
+
+APPO 增加一个小型的显示状态组件，建议放在实现包的 `console.py`。它仅接受明确类型的 counters、CollectorMetrics、Python learner metrics 和 phase durations，复用公共窗口并构造 TrainingPanelStats；不持有 learner、writer 或 worker，不发送 IPC，不重建一套通用 trainer abstraction。
+
+| 显示项 | 来源及含义 |
+| --- | --- |
+| updates | `learner.update_count` / `cfg.max_iterations`，累计更新次数 |
+| consumed env steps | `learner.global_step`，每次 update 消费 T×N；不乘 epochs/minibatches |
+| FPS | rolling delta(global_step)/delta(monotonic time)，标明 consumed |
+| updates/s | rolling delta(update_count)/delta(time) |
+| elapsed / ETA | 进入可训练主循环后本次调用的时间；启动状态单独报告启动等待 |
+| recent return / length | `record.returns` / `record.lengths` 输入独立 EpisodeWindow，最近 100 个已完成回合 |
+| completed episodes | 该 EpisodeWindow 的本次调用累计数；不假装恢复了 checkpoint 中不存在的 episode 历史 |
+| learner scalars | 显式映射现有 policy/value loss、entropy、KL、learning rate、policy std、grad norm；保留生产者的原有聚合语义 |
+| queue | `ring.size()` / `cfg.queue_chunks` 为瞬时 chunks 快照，仅在纯文本 diagnostics/timing 场景按需显示；面板不再有通用 buffer 行 |
+| weight lag | 现有 `record.published_version - record.weight_version`，标明 collector chunk 的版本观测，不称为父进程实时最新滞后 |
+| transport / device | 已解析的 transition transport、weight transport 与 learner/collector device 记录在训练启动日志，不占面板 diagnostics；面板 diagnostics 只保留随训练变化的 weight lag |
+| collector timing | `record.latency_s`，一整个 rollout chunk 的采集 host wall duration，不含之后的 publication/backpressure |
+| learner timings | 现有 ingest、optimize、weight publish host wall duration；明确单位与样本边界 |
+
+每个 record 在 learner 成功完成该 batch 后登记一次。原始 episode return 已在 collector 中维护，不从经过 timeout bootstrap 的 batch reward 重算。
+
+### 3.1 时间窗口与并发语义
+
+- EpisodeWindow 独立于日志分支；首次完成 episode 前显示 `n/a`，已有回合后在新回合未完成期间保留最近窗口均值。
+- TimingWindow 按显示间隔累计、生成均值后 reset。没有新 timing 样本时显示上一份有效结果并保留样本边界说明，不用 0 假装测量结果。
+- learner 的现有 update duration 包含 optimize 与 publish，但不含 ingest。若显示父进程 ingest+optimize+publish 之和，应明确命名为 learner processing host wall，不把它混同为完整 loop wall。
+- collector 与 learner 分组并列，绝不把两者相加解释为串行 update 时间，不显示跨进程总 share 或伪造 learn_percent。
+- 面板通过 `timings: tuple[TimingNode, ...]` 接收计时森林。每个节点包含 `name`、`duration_ms: float | None` 和 `children`；节点耗时由生产方显式提供，不默认对子节点求和。collector 与各 learner 是独立根节点，不创建跨并发进程的合计。
+- SHARE 使用直接父节点的耗时作为分母；父节点耗时缺失或为零时不显示子节点占比。纯组织节点的耗时为 `None`，不借用祖先分母。明细可以不完整或重叠，不强制占比合计为 100%。
+- 计时树只在面板刷新时由计时窗口快照构造；训练热路径继续累计原有数值，不重建展示对象。普通文本与 Rich 面板均递归渲染同一结构。
+- 所有计时都是现有 host wall/enqueue 边界，不能声称为 GPU kernel 精确执行时间；不增加 CUDA events 或同步用于面板。
+
+### 3.2 日志窗口完全独立
+
+APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。`motrix_rl.log.metric_window.MetricWindow` 借用 logger，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(key, value)` 只记录数值，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。`flush(step, env_steps=..., force=False)` 按调用方提供的 step 取模判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。
+
+APPO 仅保留无状态 key/value 映射：episode 样本用 mean，其余标量用 last；trainer 传 update_count 作为 step，最终迭代 force flush。保留现有 tags、step、env_steps 与窗口清空语义。显示窗口独立，不能 drain 或 clear 日志窗口。其他 provider 的现有 scalars 入口不强制迁移。
+
+异步轮询可能跳过 step 的整数倍。通用 `StepLogSchedule` 从 initial_step 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。MetricWindow 复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
+
+系统采样由 `motrix_rl.system_metrics.SystemSampler` 生成 UI 无关的 `SystemStats`；面板和 `motrix_rl.log.system_metrics.system_scalars` 各自映射同一观测，不以 TrainingPanelStats 作为日志输入。保持 provider 的输出范围：FastSAC 的 sys/* 仅发 live，APPO 不自动新增系统指标。
+
+设备侧 `TensorMetricWindow` 在创建时确定 mean/range 策略，在原设备累计 sum/count/min/max，drain 才转换 Python 标量；不得用每 update 的 float()/item() 替换而引入逐步 GPU 同步。FastSAC worker 的阶段时长使用共享 TimingWindow，输出节拍使用 StepLogSchedule，首份/首 update 完成通知显式强制发送。
+
+FastSAC sync 的 step 统一为完成采集批次数，env_steps=step*num_envs，interval 与最终输出使用完成批次语义，不保留旧零基日志偏移。恢复和 warmup/refill 的策略仍由算法决定。
+
+### 3.3 Collector 快照契约
+
+`motrix_rl.collector_stats.CollectorStats` 是可重复读取的最新观测快照，不是 APPO 每 chunk 消费一次的增量记录。`episodes` 是本次 collector 调用的累计完成数，mean_return/mean_episode_length 来自生产方最近回合窗口，不能用累计数作为均值权重；无回合样本用 None，真实非有限观测保留。reward_terms/timings 为报告窗口，env_metrics/diagnostics 为最新值。生产方创建独立映射副本，跨进程发送完整 dataclass 与 TimingNode 树。
+
+`CollectorStatsTracker` 维护最近 N 个完成回合与累计计数，reward terms 按报告窗口求均值，timing 每次 `record_timings` 表示一个成功采集批次（未执行阶段显式记零）。snapshot 清空 reward/timing 窗口但保留最近回合、累计计数与最新 env/diagnostics；环境 profiler 已算好的 ms 均值通过 snapshot 的显式覆盖参数加入，不二次平均。collector 只提交普通数值，core 不读环境或算法字段。
+
+`CollectorStatsTracker` 构造时绑定 collector_id、num_envs/device 与最近回合窗口长度；record_step 接收原始 rewards、显式 episode_done、reward_terms 和环境 metrics，统一维护逐环境 return/length、完成回合窗口及报告窗口。完成行向量化导出后清零；reset(env_ids) 只丢弃指定未完成轨迹，不改变累计完成数/最近窗口，不 reset 环境、不 bootstrap、不读取具体 env。snapshot 不清逐环境未完成轨迹。FastSAC 负责从结果中提取 terminated|truncated 和原始 reward，再提交观测。
+
+启用 `collect_episode_deltas=True` 后，tracker 独立积累完成回合原始样本，`take_episodes()` 消费一次；snapshot/reset 均不消费此增量。APPO 使用增量构造 chunk sideband，保持日志区间按 episode 加权均值；环境 metrics 仍在 chunk 末尾归约一次，避免额外逐步设备同步。默认快照模式不保存无限增长的增量历史。
+
+FastSAC 保留等权 collector 均值、episodes 求和、policy_lag 取最大值的现有策略；policy_lag 位于 diagnostics，不成为 core 的算法专属字段。日志边界将缺失均值转换为 NaN 占位以保留 TensorBoard tags/live placeholders 语义；面板直接接收 None。快照重复读取不得重复累积 episode 或进入增量 mean 日志窗口。
+
+## 4. Worker 输出隔离
+
+FastSAC 已有 spawn 继承 stdout/stderr 文件描述符、child 内 logging 配置的两段机制。提取真正通用的文件输出能力到 `motrix_rl`，由 Worker 启动路径复用；FastSAC 原调用方同步切换到定义模块，不保留同一 PR 中间版本的 wrapper。
+
+建议在 `WorkerRuntime` 增加可选日志文件路径，并由 Worker.start/bootstrap 协同处理：
+
+1. 父进程建立日志目录，在 Process.start 的短作用域内让子进程继承日志 fd，覆盖 spawn 重导入 Torch/simulator 时的 Python 和 native 输出。
+2. 重定向前后 flush 父进程 Python 输出流，finally 中立即恢复父进程 fd；此机制修改进程全局 fd，必须串行启动，不能声称线程局部重定向。spawn guard 内不渲染 UI；其他父进程线程在该极短区间的输出也可能进入 worker 日志，这一限制需文档化。
+3. child bootstrap 在 placement/runtime 初始化前配置 logging 及 fd 1/2，后续 stdout、stderr、warnings、traceback 与 native 输出都留在文件。所有自有 fd 都有明确关闭路径。
+4. APPO 给 collector 传入 run 下的固定日志路径，现有 error pipe 保持不变，完整异常仍上报父进程；父进程错误信息附带日志路径。
+5. 父进程使用同一个 console 的受控输出显示重要 warning/status。关闭 Live 后正常输出最终异常。不引入日志转发队列或日志尾部线程。
+
+警告不再散落到终端，但仍完整可查：启动阶段显示 collector 日志位置，失败时再次给出位置和 error pipe traceback。非 TTY 也保留日志文件和失败摘要，不静默丢弃诊断。`logging.captureWarnings` 不作为必要条件，默认 warnings stderr 本身已写入文件；是否使用它只影响日志格式。
+
+## 5. 实施边界与顺序
+
+1. 补齐共享 panel 的 resume ETA、None/nonfinite 显示、env steps/episodes、storage labels、timing 分母控制、due/status 和纯文本 checkpoint。
+2. 提取 worker 文件日志机制，接入 WorkerRuntime；同步迁移 FastSAC 对通用 helper 的调用，保留其私有 startup UI。
+3. 实现 APPO 显示状态与父进程 hooks：启动状态、等待轮询、update 后登记、到期采样、保存成功通知和全生命周期清理。
+4. 在 APPO 使用说明中描述视图切换、consumed FPS、日志位置与非 TTY 行为；APPO 算法设计链接本文，不重复定义共享契约。
+5. 按下节验证后再考虑让其他 provider 采用同样入口。本期不强制改造 SKRL/RSLRL/SuperMimic，也不搬迁 FastSAC 的私有聚合架构。
+
+本方案不新增事件总线、provider registry、监控 daemon、worker-grid、日志 tail、通用 collector 协议或 UI 专用 transport 字段。设计确认后再建立带 TODO 的实施计划，随后进入编码。
+
+## 6. 验证
+
+### 快速契约测试
+
+- panel：fresh/resume 的 ETA 与速率 fallback、完成时 ETA、缺失回合、env steps 与 episode count、queue labels/units、并发 timing 无跨进程 share、纯文本 checkpoint。
+- cadence：假 monotonic clock 验证日志 interval 不影响显示、未到期不调用 system sampler、等待轮询可更新状态、强制通知不改变日志窗口。
+- APPO 映射：使用 CollectorMetrics 与 Python scalars 验证 consumed counter、resume baseline、raw episode、窗口重置、无重复 episode 登记与现有 learner key 映射。
+- lifecycle：正常、启动失败、learner 异常、保存失败、KeyboardInterrupt 均恢复 terminal；成功保存才更新 checkpoint，重复 close 安全。
+- 日志不变量：同一固定输入和 logging.interval 下，是否刷新面板不改变 writer/context.metrics 收到的 records、tags、step 与 env_steps。
+
+### 进程集成与人工验收
+
+- spawn 子进程在 import 阶段和 run 阶段分别产生 Python print、stderr、warning、logging、native fd 输出及异常，验证进入日志文件，父终端恢复，错误信息仍可诊断；此项属于 integration。
+- CPU CartPole 短训练覆盖首次启动、正常退出、checkpoint、warm resume；记录实际命令与结果。
+- 非 TTY 重定向验证节流和无 ANSI redraw 控制序列，并检查 worker 日志与最终失败摘要。
+- 真实 TTY 人工切换 1/2/3，分别在启动等待和训练期间 Ctrl+C，确认回显、光标和输入模式恢复。
+- CUDA 仅在真实硬件执行后报告支持证据，记录设备、执行模式、transport、命令及结果；不能以静态检查、CPU 冒烟或 skip 代替。

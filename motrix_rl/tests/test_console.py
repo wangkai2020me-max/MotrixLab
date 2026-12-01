@@ -11,7 +11,8 @@ from rich.console import Console
 
 import motrix_rl.console.panel as console_module
 from motrix_rl.console import TrainingPanelSession, TrainingPanelStats, format_training_panel, render_training_panel
-from motrix_rl.console.panel import _compact_metric_value, _format_memory, _format_value
+from motrix_rl.console.boot import BootWorker
+from motrix_rl.console.panel import TimingNode, _compact_metric_value, _format_memory, _format_value
 from motrix_rl.system_metrics import CpuLoad, MemoryUsage
 
 
@@ -76,18 +77,19 @@ def test_format_training_panel_groups_timing_metrics() -> None:
         collect_ms=2.0,
         learn_ms=3.0,
         learn_percent=0.0,
-        timing_groups={"collector": {"wait_ms": 4.0, "env_step_ms": 1.5}},
+        timings=(TimingNode("collector", None, (TimingNode("wait_ms", 4.0), TimingNode("env_step_ms", 1.5))),),
     )
 
     panel = format_training_panel(stats)
 
-    assert "collector         wait_ms 4.000" in panel
+    assert "collector" in panel
+    assert "wait_ms 4.000" in panel
     assert "env_step_ms 1.500" in panel
     assert "collector_wait_ms" not in panel
     assert "collect 2.0ms" not in panel  # standalone timing row suppressed for tree panels
 
 
-def test_format_training_panel_renders_nested_timing_groups_as_tree() -> None:
+def test_format_training_panel_renders_nested_timing_nodes_as_tree() -> None:
     stats = TrainingPanelStats(
         iteration=1,
         total_iterations=10,
@@ -101,22 +103,24 @@ def test_format_training_panel_renders_nested_timing_groups_as_tree() -> None:
         collect_ms=2.0,
         learn_ms=3.0,
         learn_percent=0.0,
-        timing_groups={
-            "learner(ms)": {
-                "drain": 0.5,
-                "update": {"total": 3.0, "critic_alpha": 2.0, "actor": 1.0},
-            },
-        },
+        timings=(
+            TimingNode(
+                "learner(ms)",
+                None,
+                (
+                    TimingNode("drain", 0.5),
+                    TimingNode("update", 3.0, (TimingNode("critic_alpha", 2.0), TimingNode("actor", 1.0))),
+                ),
+            ),
+        ),
     )
 
     panel = format_training_panel(stats)
 
     assert "drain 0.500" in panel
-    assert sum(1 for line in panel.splitlines() if line.strip() == "└─ update 3.000") == 1
-    child_lines = [line for line in panel.splitlines() if line.lstrip().startswith("└─ critic_alpha 2.000")]
-    assert len(child_lines) == 1
-    assert child_lines[0].startswith(" " * 22)
-    assert "actor 1.000" in child_lines[0]
+    assert "└─ update 3.000 ms" in panel
+    assert "      ├─ critic_alpha 2.000 ms   67%" in panel
+    assert "      └─ actor 1.000 ms   33%" in panel
 
 
 def test_format_training_panel_strips_markup_from_group_titles() -> None:
@@ -133,7 +137,7 @@ def test_format_training_panel_strips_markup_from_group_titles() -> None:
         collect_ms=2.0,
         learn_ms=3.0,
         learn_percent=0.0,
-        timing_groups={"learner [magenta]3.0[/]ms": {"drain": 0.5}},
+        timings=(TimingNode("learner [magenta]3.0[/]ms", None, (TimingNode("drain", 0.5),)),),
     )
 
     panel = format_training_panel(stats)
@@ -202,10 +206,17 @@ def _render_panel(stats: TrainingPanelStats, *, view: str = "overview", width: i
 
 def test_render_training_panel_overview_keeps_timing_tree_hidden() -> None:
     stats = _panel_stats(
-        timing_groups={
-            "collector": {"env_step": 1.0, "sync": {"total": 0.5, "weights": 0.25}},
-            "learner": {"update": {"total": 3.0, "critic": 2.0}},
-        },
+        timings=(
+            TimingNode(
+                "collector",
+                2.0,
+                (
+                    TimingNode("env_step", 1.0),
+                    TimingNode("sync", 0.5, (TimingNode("weights", 0.25),)),
+                ),
+            ),
+            TimingNode("learner", 3.0, (TimingNode("update", 3.0, (TimingNode("critic", 2.0),)),)),
+        ),
     )
 
     panel = _render_panel(stats)
@@ -226,18 +237,25 @@ def test_render_training_panel_overview_keeps_timing_tree_hidden() -> None:
 
 def test_render_training_panel_detail_view_shows_timing_tree_with_shares() -> None:
     stats = _panel_stats(
-        timing_groups={
-            "collector": {
-                "env_step": {
-                    "total": 18.0,
-                    "apply_action": 1.0,
-                    "physics": {"total": 15.0, "read": 12.0},
-                    "reset": 2.0,
-                },
-                "sync": {"total": 0.5, "weights": 0.25},
-            },
-            "learner": {"update": {"total": 3.0, "critic": 2.0}},
-        },
+        timings=(
+            TimingNode(
+                "collector",
+                20.0,
+                (
+                    TimingNode(
+                        "env_step",
+                        18.0,
+                        (
+                            TimingNode("apply_action", 1.0),
+                            TimingNode("physics", 15.0, (TimingNode("read", 12.0),)),
+                            TimingNode("reset", 2.0),
+                        ),
+                    ),
+                    TimingNode("sync", 0.5, (TimingNode("weights", 0.25),)),
+                ),
+            ),
+            TimingNode("learner", 3.0, (TimingNode("update", 3.0, (TimingNode("critic", 2.0),)),)),
+        ),
         timing_metrics={"queue_depth": 1.0},
         diagnostics={"UTD": 0.5},
     )
@@ -251,7 +269,9 @@ def test_render_training_panel_detail_view_shows_timing_tree_with_shares() -> No
     assert "learner" in detail
     assert "env_step" in detail
     assert "Timing detail" in detail
-    assert "Diagnostics" in detail
+    # Diagnostics own an overview card instead of living in the timing view.
+    assert "Diagnostics" in overview
+    assert "Diagnostics" not in detail
     # env_step sub-stages render as an indented subtree under their total,
     # with second-level stages (physics -> read) nested one level deeper
     assert "apply_action" in detail
@@ -444,3 +464,155 @@ def test_console_module_degrades_without_posix_tty_support(_reload_console_modul
     stats = _panel_stats()
     assert "Run progress" in _render_panel(stats)
     assert "iter" in reloaded.format_training_panel(stats)
+
+
+def test_resume_eta_uses_invocation_progress_not_absolute_iteration() -> None:
+    from motrix_rl.console.panel import _eta_seconds, _iter_rate_text
+
+    resumed = _panel_stats(iteration=1000, initial_iteration=990, total_iterations=1010, elapsed_seconds=10.0)
+    assert _eta_seconds(resumed) == 10.0
+    assert "1 iter/s" in _iter_rate_text(resumed)
+    rolling = _panel_stats(iteration=1000, total_iterations=1010, elapsed_seconds=10.0, iterations_per_second=0.5)
+    assert _eta_seconds(rolling) == 20.0  # rolling rate wins over cumulative delta
+    fresh_done = _panel_stats(iteration=10, total_iterations=10, elapsed_seconds=5.0)
+    assert _eta_seconds(fresh_done) == 0.0
+    no_progress = _panel_stats(iteration=1000, initial_iteration=1000, total_iterations=1010, elapsed_seconds=5.0)
+    assert _eta_seconds(no_progress) is None
+
+
+@pytest.mark.parametrize("rich", [False, True])
+def test_unavailable_episode_values_render_as_na_not_zero(rich) -> None:
+    stats = _panel_stats(mean_return=None, mean_episode_length=None, episodes=0)
+    text = format_training_panel(stats) if not rich else _render_panel(stats)
+    assert "n/a" in text
+    assert "nan" not in text
+
+
+def test_format_training_panel_hides_buffer_row_without_storage() -> None:
+    stats = _panel_stats(buffer_size=None, buffer_capacity=None)
+    assert "buffer" not in format_training_panel(stats)
+    assert " buffer      3/8" in format_training_panel(_panel_stats(buffer_size=3, buffer_capacity=8))
+
+
+def test_plain_text_fallback_shows_checkpoint_path() -> None:
+    rendered = []
+    monkeypatch = pytest.MonkeyPatch()
+    monkeypatch.setattr(console_module, "open_training_live", lambda: (None, None))
+    monkeypatch.setattr(console_module, "emit_training_panel", lambda live, stats, **k: rendered.append(stats))
+    try:
+        session = TrainingPanelSession.open(title="test", interval_seconds=60.0)
+        session.checkpoint("/tmp/ckpt.pt")
+        stats = _panel_stats(checkpoint_path="/tmp/ckpt.pt")
+        session.submit(stats)
+    finally:
+        monkeypatch.undo()
+    assert session._last_checkpoint == "/tmp/ckpt.pt"
+
+
+def test_due_gates_refresh_until_first_submitted_frame(monkeypatch) -> None:
+    monkeypatch.setattr(console_module, "open_training_live", lambda: (None, None))
+    monkeypatch.setattr(console_module, "emit_training_panel", lambda live, stats, **k: None)
+    session = TrainingPanelSession.open(title="test", interval_seconds=60.0)
+    assert session.due()
+    stats = _panel_stats()
+    session.submit(stats)
+    assert not session.due()  # submit refreshed immediately on first frame
+    session.close()
+    assert session._closed
+
+
+@pytest.mark.parametrize("duration", [None, 0.0])
+def test_timing_share_requires_positive_parent_duration(duration: float | None) -> None:
+    stats = _panel_stats(timings=(TimingNode("collector", duration, (TimingNode("collect", 5.0),)),))
+    assert "SHARE" not in _render_panel(stats, view="timing")
+    assert all("%" not in line for line in format_training_panel(stats).splitlines() if "collect 5.000" in line)
+
+
+@pytest.mark.parametrize("rich", [False, True])
+def test_timing_shares_use_direct_parent_not_sibling_sum_or_other_roots(rich: bool) -> None:
+    stats = _panel_stats(
+        timings=(
+            TimingNode(
+                "collector",
+                20.0,
+                (
+                    TimingNode("env_step", 10.0, (TimingNode("physics", 8.0),)),
+                    TimingNode("organization", None, (TimingNode("unscoped", 7.0),)),
+                ),
+            ),
+            TimingNode("learner", 100.0, (TimingNode("optimize", 25.0),)),
+        )
+    )
+    rendered = _render_panel(stats, view="timing") if rich else format_training_panel(stats)
+    for name, share in (("env_step", "50%"), ("physics", "80%"), ("optimize", "25%")):
+        assert any(name in line and share in line for line in rendered.splitlines())
+    for name in ("organization", "unscoped"):
+        assert all("%" not in line for line in rendered.splitlines() if name in line)
+
+
+def test_boot_plain_output_reports_changes_without_log_frames(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(console_module, "open_training_live", lambda: (None, None))
+    session = console_module.TrainingPanelSession.open()
+    boot = session.boot_panel((BootWorker("collector"),))
+    boot.message("waiting")
+    boot.refresh()  # plain mode has no frame to redraw; events carry the output
+    boot.mark_ready("collector")
+    boot.message("building learner")
+    session.close()
+    assert capsys.readouterr().out.splitlines() == [
+        "waiting",
+        "collector: ready",
+        "building learner",
+    ]
+
+
+def test_boot_and_training_share_live_and_close_once(monkeypatch) -> None:
+    updates = []
+    stopped = []
+
+    class RecordingLive:
+        def update(self, frame, *, refresh: bool) -> None:
+            updates.append(frame)
+
+        def stop(self) -> None:
+            stopped.append(True)
+
+    live = RecordingLive()
+    console = Console(width=100, height=24)
+    monkeypatch.setattr(console_module, "open_training_live", lambda **kwargs: (console, live))
+    monkeypatch.setattr(
+        console_module, "emit_training_panel", lambda target, stats, **kwargs: target.update(stats, refresh=True)
+    )
+    session = console_module.TrainingPanelSession.open(screen=True, interval_seconds=60.0)
+    boot = session.boot_panel((BootWorker("collector"),))
+    boot.message("waiting")
+    boot.refresh()
+    boot.refresh()  # throttled: no event within the interval
+    assert len(updates) == 1
+    boot.mark_ready("collector")
+    assert len(updates) == 2  # readiness events redraw immediately
+    stats = _panel_stats()
+    session.submit(stats)
+    assert updates[-1] is stats
+    session.close()
+    session.close()
+    assert updates[-1] is stats  # closing redraws the latest frame, then stops
+    assert stopped == [True]
+
+
+def test_boot_exception_stops_same_live(monkeypatch) -> None:
+    stopped = []
+
+    class RecordingLive:
+        def update(self, frame, *, refresh: bool) -> None:
+            pass
+
+        def stop(self) -> None:
+            stopped.append(True)
+
+    monkeypatch.setattr(console_module, "open_training_live", lambda **kwargs: (Console(), RecordingLive()))
+    with pytest.raises(RuntimeError, match="startup failed"):
+        with console_module.TrainingPanelSession.open(screen=True) as session:
+            session.boot_panel((BootWorker("collector"),)).message("waiting")
+            raise RuntimeError("startup failed")
+    assert stopped == [True]

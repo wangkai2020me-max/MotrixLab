@@ -11,10 +11,14 @@ import torch
 from motrix_env_core import registry as env_registry
 from motrix_env_core.renderer import RenderConfig
 from motrix_rl import checkpoints
-from motrix_rl.console import EpisodeWindow, PanelSystemSampler, TrainingPanelSession, TrainingPanelStats
-from motrix_rl.console.metrics import ROLLOUT_MEANS, system_scalars
+from motrix_rl.collector_stats import CollectorStatsTracker
+from motrix_rl.console import TrainingPanelSession, TrainingPanelStats
+from motrix_rl.console.data import RateTracker
 from motrix_rl.contracts import TrainerBase, TrainerContext
 from motrix_rl.device import resolve_default_device
+from motrix_rl.log.schedule import StepLogSchedule
+from motrix_rl.log.system_metrics import ROLLOUT_MEANS, system_scalars
+from motrix_rl.system_metrics import SystemSampler
 from motrix_rl.training_logger import TrainingLogger
 from motrix_rl_builtin.fastsac.agent import FastSacAgent
 from motrix_rl_builtin.fastsac.config import FastSacCfg
@@ -203,20 +207,17 @@ class Trainer(TrainerBase):
         agent.set_train_mode()
 
         obs, critic_obs = env.reset()
-        ep_return = torch.zeros(agent.num_envs, device=device)
-        ep_len = torch.zeros(agent.num_envs, device=device)
-        episode_window = EpisodeWindow(max_episodes=100)
-
-        # window accumulators for the console panel
-        start_time = time.time()
-        last_log_time = start_time
+        tracker = CollectorStatsTracker(0, num_envs=agent.num_envs, device=device)
+        start_time = time.monotonic()
         last_log_step = agent.global_step
-        term_accum: dict[str, float] = {}
-        term_count = 0
+        initial_iteration = agent.global_step
+        schedule = StepLogSchedule(logging_interval, initial_step=initial_iteration)
+        rate = RateTracker()
+        rate.update(initial_iteration, now=start_time)
         # per-iter phase timing accumulators (collector vs learner), reset each log window
         t_collect = 0.0
         t_learn = 0.0
-        system_sampler = PanelSystemSampler()
+        system_sampler = SystemSampler()
         last_checkpoint_path: str | None = None
 
         panel = TrainingPanelSession.open(title=f"{self._env_name}/motrix.fastsac")
@@ -258,26 +259,14 @@ class Trainer(TrainerBase):
                             final.env_ids, agent.rb.ptr - 1, final.obs.policy, final.obs.value_or_policy
                         )
 
-                ep_return += rewards
-                ep_len += 1
-                done_idx = torch.nonzero(terminated | truncated, as_tuple=False).flatten()
-                if done_idx.numel():
-                    # Vectorized: one batched gather + clear instead of
-                    # per-episode Python-level scalar indexing.
-                    episode_window.add(ep_return[done_idx].tolist(), ep_len[done_idx].tolist())
-                    ep_return[done_idx] = 0.0
-                    ep_len[done_idx] = 0.0
+                tracker.record_step(
+                    rewards,
+                    terminated | truncated,
+                    reward_terms=result.info.get("Reward", {}),
+                    metrics=result.info.get("metrics", {}),
+                )
                 obs = next_obs
                 critic_obs = next_critic_obs
-
-                # accumulate per-term reward means over the logging window.
-                # info["Reward"] holds each term's per-env contribution as a (N,)
-                # array (shared convention across backends); mean over envs here.
-                reward_terms = result.info.get("Reward")
-                if reward_terms:
-                    for k, v in reward_terms.items():
-                        term_accum[k] = term_accum.get(k, 0.0) + float(v.mean())
-                    term_count += 1
                 t_collect += time.perf_counter() - t0
 
                 # ---------------- learner phase: num_updates gradient steps on a sampled batch
@@ -286,31 +275,39 @@ class Trainer(TrainerBase):
                     agent.update(cfg.num_updates)
                     t_learn += time.perf_counter() - t1
 
-                if agent.global_step % logging_interval == 0:
-                    now = time.time()
-                    sps = (agent.global_step - last_log_step) * agent.num_envs / max(now - last_log_time, 1e-6)
+                local += 1
+                agent.global_step += 1
+                final_step = agent.global_step >= num_iterations
+                if schedule.due(agent.global_step) or final_step:
+                    now = time.monotonic()
+                    iterations_per_second = rate.update(agent.global_step, now=now)
+                    sps = iterations_per_second * agent.num_envs if iterations_per_second is not None else None
                     # Window-aggregated diagnostics (means + extremes since the
                     # last log window), shared semantics with the async
                     # trainer's payload.
                     metrics_log = agent.window_metrics.stats_and_reset() if not warming else None
-                    episode_stats = episode_window.snapshot()
+                    episode_stats = tracker.snapshot()
                     mean_ret = episode_stats.mean_return if episode_stats.mean_return is not None else float("nan")
-                    mean_len = episode_stats.mean_length if episode_stats.mean_length is not None else float("nan")
-                    term_means = {k: v / max(term_count, 1) for k, v in term_accum.items()}
+                    mean_len = (
+                        episode_stats.mean_episode_length
+                        if episode_stats.mean_episode_length is not None
+                        else float("nan")
+                    )
+                    term_means = episode_stats.reward_terms
                     # window-mean per-iter phase timings (ms); ratio shows collector/learner balance
                     n_iter_win = max(agent.global_step - last_log_step, 1)
                     collect_ms = t_collect * 1000.0 / n_iter_win
                     learn_ms = t_learn * 1000.0 / n_iter_win
                     phase_total = t_collect + t_learn
                     learn_pct = 100.0 * t_learn / max(phase_total, 1e-9)
-                    info = result.info
                     # generic env metrics channel: the wrapper merges the state's
                     # metrics snapshot into infos["metrics"], so backends log them
                     # without hardcoding any metric name.
-                    env_metrics = {k: float(np.mean(v)) for k, v in info.get("metrics", {}).items()}
+                    env_metrics = episode_stats.env_metrics
                     system = system_sampler.sample()
                     stats = TrainingPanelStats(
                         iteration=agent.global_step,
+                        initial_iteration=initial_iteration,
                         total_iterations=num_iterations,
                         steps_per_second=sps,
                         elapsed_seconds=now - start_time,
@@ -333,12 +330,11 @@ class Trainer(TrainerBase):
                         gpu_devices=system.gpu_devices,
                         checkpoint_path=last_checkpoint_path,
                     )
-                    panel.submit(stats)
+                    panel.submit(stats, force=final_step)
                     scalars = {
                         "rollout/mean_return": mean_ret,
                         "rollout/mean_ep_len": mean_len,
                         "rollout/env_reward": float(rewards.mean()),
-                        "perf/env_steps_per_s": sps,
                         "perf/collect_ms_per_iter": collect_ms,
                         "perf/learn_ms_per_iter": learn_ms,
                         "perf/learn_pct": learn_pct,
@@ -346,22 +342,21 @@ class Trainer(TrainerBase):
                         **{f"reward/{k}": v for k, v in term_means.items()},
                         **{f"train/{k}": v for k, v in (metrics_log or {}).items()},
                     }
-                    # Iteration global_step has already collected (the counter
-                    # advances at the end of the loop), so it is the
-                    # (global_step + 1)-th batch of num_envs transitions.
+                    if sps is not None:
+                        scalars["perf/env_steps_per_s"] = sps
                     training_log.scalars(
                         scalars,
                         agent.global_step,
-                        env_steps=(agent.global_step + 1) * agent.num_envs,
-                        live_extra=lambda: system_scalars(stats),
+                        env_steps=agent.global_step * agent.num_envs,
+                        live_extra=lambda: system_scalars(system),
                         placeholders=() if episode_stats.episodes else ROLLOUT_MEANS,
                     )
-                    last_log_time, last_log_step = now, agent.global_step
-                    term_accum, term_count = {}, 0
+                    last_log_step = agent.global_step
+                    schedule.mark_logged(agent.global_step)
                     t_collect, t_learn = 0.0, 0.0
 
                 if save_interval > 0 and self._context.checkpoint_dir is not None and agent.global_step > 0:
-                    if agent.global_step % save_interval == 0:
+                    if agent.global_step % save_interval == 0 and not final_step:
                         path = Path(self._context.checkpoint_dir) / f"model_{agent.global_step:07d}.pt"
                         torch.save(agent.state_dict(), path)
                         record_checkpoint(path)
@@ -369,8 +364,6 @@ class Trainer(TrainerBase):
                         last_checkpoint_path = str(path)
                         panel.checkpoint(str(path))
 
-                local += 1
-                agent.global_step += 1
         finally:
             panel.close()
 

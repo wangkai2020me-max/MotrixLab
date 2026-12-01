@@ -93,6 +93,22 @@ def test_chunk_alignment_timeout_and_endpoint() -> None:
     assert chunk["last_critic_obs"][0, 0] == 13
 
 
+def test_chunk_episode_deltas_are_consumed_and_unfinished_returns_cross_chunks() -> None:
+    class DelayedEnv(FakeEnv):
+        def step(self, actions: torch.Tensor) -> ArrayEnvState:
+            self.actions.append(actions.clone())
+            done = torch.full((3,), len(self.actions) == 3, dtype=torch.bool)
+            return self.state(done, torch.zeros(3, dtype=torch.bool))
+
+    collector = ChunkCollector(DelayedEnv(), FakeActor(), FakeCritic(), AppoCfg(rollout_steps=2), torch.device("cpu"))
+    _, returns, lengths, _ = collector.collect()
+    assert returns == [] and lengths == []
+    _, returns, lengths, _ = collector.collect()
+    assert returns == [3.0] * 3 and lengths == [3] * 3
+    _, returns, lengths, _ = collector.collect()
+    assert returns == [] and lengths == []
+
+
 def test_borrowed_carrier_reuse_only_after_publication() -> None:
     cfg = AppoCfg(rollout_steps=2)
     collector = ChunkCollector(FakeEnv(), FakeActor(), FakeCritic(), cfg, torch.device("cpu"))

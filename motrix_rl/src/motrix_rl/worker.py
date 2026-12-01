@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import multiprocessing as mp
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from dataclasses import dataclass
 from multiprocessing.context import BaseContext
+from pathlib import Path
 
+from motrix_rl.log.process_logging import configure_process_logging, inherit_log_stdio
 from motrix_rl.numa import apply_binding, spawn_placement
 
 
@@ -24,11 +27,15 @@ class WorkerRuntime:
 
     The caller owns seed derivation and thread budgets. ``seed`` initializes
     Python, NumPy and Torch default RNGs; NumPy uses its low 32 bits.
-    Unset values leave process defaults untouched.
+    ``log_path`` routes the child's logging and fd 1/2 to a file so its output
+    cannot corrupt a parent-owned console; the parent also holds the file on
+    fd 1/2 across spawn so import-time output is captured too. Unset values
+    leave process defaults untouched.
     """
 
     torch_num_threads: int | None = None
     seed: int | None = None
+    log_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.torch_num_threads is not None and self.torch_num_threads < 1:
@@ -108,18 +115,25 @@ class Worker(ABC):
         """Start this task and return its parent-side lifecycle handle."""
         worker_name = name or type(self).__name__
         worker_placement = placement or WorkerPlacement()
+        worker_runtime = runtime or WorkerRuntime()
         process = ctx.Process(
             target=_worker_bootstrap,
-            args=(self, worker_placement, worker_name, runtime or WorkerRuntime()),
+            args=(self, worker_placement, worker_name, worker_runtime),
             name=worker_name,
         )
-        with spawn_placement(worker_placement.numa_node, worker_name):
-            process.start()
+        # Spawn children inherit fd 1/2 across Process.start(); the guard makes
+        # import-time output land in the worker log instead of the terminal.
+        guard = inherit_log_stdio(worker_runtime.log_path) if worker_runtime.log_path is not None else nullcontext()
+        with guard:
+            with spawn_placement(worker_placement.numa_node, worker_name):
+                process.start()
         return WorkerHandle(process, name=worker_name, placement=worker_placement)
 
 
 def _worker_bootstrap(worker: Worker, placement: WorkerPlacement, worker_name: str, runtime: WorkerRuntime) -> None:
     """Apply placement, runtime settings and seeds, then invoke the worker task."""
+    if runtime.log_path is not None:
+        configure_process_logging(runtime.log_path)
     apply_binding(worker_name, placement.numa_node, list(placement.cpus))
     if runtime.torch_num_threads is not None or runtime.seed is not None:
         import torch

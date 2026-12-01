@@ -56,4 +56,15 @@ fixed, equally sized minibatches. Compile/capture startup cost is separate from
 steady-state performance. Floating-point fusion can change adaptive KL decisions
 near a threshold; accelerated runs are not promised to be bitwise identical.
 
+Training runs a live console in the parent process: overview/timing/system
+views switch with 1/2/3 in a TTY, plain text is throttled when stdout is not a
+TTY, and startup stages plus the last saved checkpoint are shown. FPS counts
+learner-consumed transitions; episode return/length use raw completed episodes
+from consumed chunks; queue depth is the rollout queue in chunks; stage
+timings are host wall times of concurrent collector and learner processes and
+are never summed into a serial total. Collector stdout/stderr/warnings are
+redirected to `run_dir/logs/collector.log`; collector failures still travel
+the error channel with the log path reported. These console outputs do not
+change TensorBoard or live-metrics records.
+
 Algorithm and data ownership details: [APPO design](../wiki/design/appo.md).

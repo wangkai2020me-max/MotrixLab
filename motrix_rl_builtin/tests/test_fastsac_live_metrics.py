@@ -31,10 +31,11 @@ from motrix_rl_builtin.fastsac.wrap import FastSacStepResult
 
 from motrix_env_core.observations import ObservationGroupSpec, ObservationSpec
 from motrix_rl import checkpoints
+from motrix_rl.collector_stats import CollectorStats
 from motrix_rl.config import CheckpointConfig, LoggingConfig
+from motrix_rl.console.timing import timing_nodes_from_paths
 from motrix_rl.contracts import TrainerContext
 from motrix_rl.metrics import JsonlSink, MetricsLogger
-from motrix_rl.system_metrics import CpuLoad, GpuDeviceUsage, MemoryUsage
 
 SYNC_TB_TAGS = {
     "rollout/mean_return",
@@ -182,36 +183,6 @@ def _assert_live_matches_tensorboard(
             assert live[tag] == (None if math.isnan(value) else pytest.approx(value)), tag
 
 
-def test_system_scalars_use_the_fixed_key_list():
-    from motrix_rl.console.metrics import system_scalars
-
-    gib = 1024**3
-    stats = SimpleNamespace(
-        cpu_load=CpuLoad(
-            utilization_percent=37.5,
-            used_logical_cpus=3.0,
-            logical_cpu_count=8,
-            physical_core_count=4,
-            iowait_percent=0.0,
-            steal_percent=0.0,
-            per_core_percent=(37.5,) * 8,
-        ),
-        memory_usage=MemoryUsage(used_bytes=3 * gib, total_bytes=16 * gib),
-        gpu_devices=[
-            GpuDeviceUsage(index=0, utilization_percent=55.0, memory=MemoryUsage(used_bytes=2 * gib, total_bytes=gib)),
-            GpuDeviceUsage(index=1, utilization_percent=None, memory=None),
-        ],
-    )
-
-    assert system_scalars(stats) == {
-        "sys/cpu_percent": 37.5,
-        "sys/mem_used_gb": 3.0,
-        "sys/gpu0/util_percent": 55.0,
-        "sys/gpu0/mem_used_gb": 2.0,
-    }
-    assert system_scalars(SimpleNamespace(cpu_load=None, memory_usage=None, gpu_devices=None)) == {}
-
-
 # ---------------------------------------------------------------- sync trainer
 class _SyncEnv:
     """Two-step episodes, one reward term and one env metric; rewards turn NaN from step ``diverge_at``."""
@@ -240,7 +211,7 @@ class _SyncEnv:
             terminated=torch.full((n,), self._t % 2 == 0),
             truncated=torch.zeros(n, dtype=torch.bool),
             final_obs=None,
-            info={"Reward": {"alive": np.full(n, 0.5)}, "metrics": {"height": np.full(n, 0.9)}},
+            info={"Reward": {"alive": np.full(n, 0.5)}, "metrics": {"height": 0.9}},
         )
 
 
@@ -273,7 +244,7 @@ class _SyncAgent:
         self.global_step = state["global_step"]
 
 
-def _train_sync(tmp_path, monkeypatch, *, resume_from=None, diverge_at=None):
+def _train_sync(tmp_path, monkeypatch, *, resume_from=None, diverge_at=None, logging_interval=2):
     from motrix_rl_builtin.fastsac.sync.train import Trainer
 
     writer = _RecordingWriter()
@@ -284,7 +255,13 @@ def _train_sync(tmp_path, monkeypatch, *, resume_from=None, diverge_at=None):
     rl_cfg = SimpleNamespace(trainer=SimpleNamespace(num_learning_iterations=8))
     metrics, sink = _logger(tmp_path)
     context = _context(
-        tmp_path, rl_cfg, metrics, num_envs=num_envs, logging_interval=2, save_interval=4, resume_from=resume_from
+        tmp_path,
+        rl_cfg,
+        metrics,
+        num_envs=num_envs,
+        logging_interval=logging_interval,
+        save_interval=4,
+        resume_from=resume_from,
     )
 
     Trainer(context=context).train()
@@ -295,12 +272,21 @@ def test_sync_trainer_emits_tensorboard_tags_as_live_scalars(tmp_path, monkeypat
     sink, writer = _train_sync(tmp_path, monkeypatch)
 
     scalars = [r for r in sink.records if r["kind"] == "scalars"]
-    assert [r["step"] for r in scalars] == [0, 2, 4, 6]
-    # Iteration global_step has already collected at its log point: env_steps = (global_step + 1) * num_envs,
-    # so the last point of 8 iterations reaches total_steps = 8 * num_envs.
-    assert [r["axes"]["env_steps"] for r in scalars] == [3, 9, 15, 21]
+    assert [r["step"] for r in scalars] == [2, 4, 6, 8]
+    # Steps count completed batches, including the final batch.
+    assert [r["axes"]["env_steps"] for r in scalars] == [6, 12, 18, 24]
     assert {tag for tag, _, _ in writer.scalars} == SYNC_TB_TAGS
-    _assert_live_matches_tensorboard(sink, writer, no_episode_steps=(0,))
+    _assert_live_matches_tensorboard(sink, writer)
+
+
+@pytest.mark.parametrize("interval", [0, 3, 100])
+def test_sync_trainer_logs_final_completed_batch_without_duplicate(tmp_path, monkeypatch, interval):
+    sink, _ = _train_sync(tmp_path, monkeypatch, logging_interval=interval)
+    records = [record for record in sink.records if record["kind"] == "scalars"]
+    steps = [record["step"] for record in records]
+    assert steps[-1] == 8
+    assert len(steps) == len(set(steps))
+    assert records[-1]["axes"]["env_steps"] == 24
 
 
 def test_sync_trainer_emits_lifecycle_events(tmp_path, monkeypatch):
@@ -319,13 +305,13 @@ def test_sync_trainer_emits_lifecycle_events(tmp_path, monkeypatch):
 
 
 def test_sync_trainer_leaves_placeholder_rollout_means_out_of_live(tmp_path, monkeypatch):
-    sink, writer = _train_sync(tmp_path, monkeypatch)
+    sink, writer = _train_sync(tmp_path, monkeypatch, logging_interval=1)
 
-    # No episode has ended at step 0: TensorBoard keeps its NaN, live leaves the keys out
+    # No episode has ended at step 1: TensorBoard keeps its NaN, live leaves the keys out
     # instead of spending their one nonfinite event on the placeholder.
-    assert all(math.isnan(v) for tag, v, step in writer.scalars if tag in ROLLOUT_MEANS and step == 0)
+    assert all(math.isnan(v) for tag, v, step in writer.scalars if tag in ROLLOUT_MEANS and step == 1)
     first = next(r for r in sink.records if r["kind"] == "scalars")
-    assert first["step"] == 0 and not ROLLOUT_MEANS & set(first["data"])
+    assert first["step"] == 1 and not ROLLOUT_MEANS & set(first["data"])
     assert "nonfinite" not in {name for name, _ in _events(sink)}
 
 
@@ -349,11 +335,10 @@ def test_sync_trainer_reports_resume(tmp_path, monkeypatch):
     assert _events(sink) == [
         ("resumed", 4),
         ("run_started", 4),
-        ("checkpoint_saved", 4),
         ("warmup_done", 7),  # warmup restarts on resume: the replay buffer is empty
         ("checkpoint_saved", 8),
     ]
-    assert [(r["step"], r["axes"]["env_steps"]) for r in sink.records if r["kind"] == "scalars"] == [(4, 15), (6, 21)]
+    assert [(r["step"], r["axes"]["env_steps"]) for r in sink.records if r["kind"] == "scalars"] == [(6, 18), (8, 24)]
 
 
 # ---------------------------------------------------------------- async trainer (parent process)
@@ -369,7 +354,7 @@ class _FastTime:
         self._origin = time.time()
         self._speedup = speedup
 
-    def time(self) -> float:
+    def monotonic(self) -> float:
         return self._origin + (time.time() - self._origin) * self._speedup
 
     def sleep(self, seconds: float) -> None:
@@ -417,30 +402,27 @@ class _Stage(NamedTuple):
     updates: int | None = None
 
 
-def _snapshot(collector_id: int, stage: _Stage) -> dict:
+def _snapshot(collector_id: int, stage: _Stage) -> CollectorStats:
     no_episode = stage.episodes == 0
-    return {
-        "collector_id": collector_id,
-        "return": math.nan if no_episode else stage.mean_return,
-        "ep_len": math.nan if no_episode else 12.0,
-        "episodes": stage.episodes,
-        "reward_terms": {"alive": 0.5},
-        "env_metrics": {"height": 0.9},
-        "policy_lag": collector_id + 1,
-        "timing_ms": {"collect": 2.0, "env_step": 1.0, "sync": 0.5, "sync.wait_writer": 0.2},
-    }
+    return CollectorStats(
+        collector_id=collector_id,
+        mean_return=None if no_episode else stage.mean_return,
+        mean_episode_length=None if no_episode else 12.0,
+        episodes=stage.episodes,
+        reward_terms={"alive": 0.5},
+        env_metrics={"height": 0.9},
+        diagnostics={"policy_lag": collector_id + 1},
+        timings=timing_nodes_from_paths({"collect": 2.0, "env_step": 1.0, "sync": 0.5, "sync.wait_writer": 0.2}),
+    )
 
 
 def _payload(step: int, checkpoint_path: str | None) -> dict:
     warming = step < LEARNING_STARTS
     return {
         "rank": 0,
-        "step": step,
-        "sps": 100.0,
         "updates": 2 * step,
         "training_started": True,
         "metrics": None if warming else {"qf_loss": 0.25, "actor_loss": -1.5},
-        "warming": warming,
         "learn_ms": 1.0,
         "learn_pct": 40.0,
         "learner_timing": {},
@@ -505,7 +487,7 @@ class _Workers:
                 if payload["updates"] == 0:
                     self._wait_until(lambda: args["learner_data_queue"].empty() or control.stop)
                     continue
-                if self.live and payload["step"] % self.logging_interval == 0:
+                if self.live and (control.collector_steps // NUM_COLLECTORS) % self.logging_interval == 0:
                     expected_logs += 1
                     self._wait_until(lambda: self.sink.count("scalars") >= expected_logs or control.stop)
                 else:
@@ -609,9 +591,9 @@ def test_async_panel_waits_for_first_learner_update(tmp_path, monkeypatch):
     trainer, _ = _train_async(tmp_path, monkeypatch, workers, num_iterations=30)
     panels = []
     monkeypatch.setattr(
-        async_train.AsyncPanelRenderer,
-        "render",
-        lambda self, sample, **kwargs: panels.append(sample.stats),
+        async_train.TrainingPanelSession,
+        "submit",
+        lambda self, stats, **kwargs: panels.append(stats),
     )
 
     trainer.train()
@@ -633,7 +615,7 @@ def test_async_run_can_finish_without_any_training_update(tmp_path, monkeypatch)
 def test_async_panel_reports_zero_throughput_after_collection_stalls(monkeypatch):
     from motrix_rl_builtin.fastsac.async_impl import stats as async_stats
 
-    monkeypatch.setattr(async_stats.time, "time", iter((0.0, 1.0, 2.0, 3.0)).__next__)
+    monkeypatch.setattr(async_stats, "time", SimpleNamespace(monotonic=iter((0.0, 1.0, 2.0, 3.0)).__next__))
     control = SimpleNamespace(collector_steps=20)
     collector_queue = queue.Queue()
     learner_queue = queue.Queue()
@@ -702,7 +684,7 @@ def test_async_trainer_emits_tensorboard_tags_events_and_collector_env_steps(tmp
 def test_async_weight_publish_rate_uses_logging_window_baseline(monkeypatch):
     from motrix_rl_builtin.fastsac.async_impl import stats as async_stats
 
-    monkeypatch.setattr(async_stats.time, "time", iter((0.0, 1.0, 2.0, 3.0)).__next__)
+    monkeypatch.setattr(async_stats, "time", SimpleNamespace(monotonic=iter((0.0, 1.0, 2.0, 3.0)).__next__))
     control = SimpleNamespace(collector_steps=10)
     collector_queue = queue.Queue()
     learner_queue = queue.Queue()
@@ -837,3 +819,32 @@ def test_async_trainer_leaves_placeholder_rollout_means_out_of_live(tmp_path, mo
         (r["data"]["key"], r["step"]) for r in sink.records if r["kind"] == "event" and r["data"]["name"] == "nonfinite"
     ]
     assert nonfinite == [("rollout/mean_return", 30)]
+
+
+@pytest.mark.parametrize("resume_step", [0, 100])
+def test_async_update_rate_baselines_first_observation_not_historical_updates(monkeypatch, resume_step):
+    from motrix_rl_builtin.fastsac.async_impl import stats as async_stats
+
+    monkeypatch.setattr(async_stats, "time", SimpleNamespace(monotonic=iter((0.0, 1.0, 3.0)).__next__))
+    step = resume_step + 10
+    control = SimpleNamespace(collector_steps=step)
+    source = AsyncTrainingStatsSource(
+        collector_data_queues=[],
+        learner_data_queue=queue.Queue(),
+        control=control,
+        num_envs=1,
+        num_collectors=1,
+        num_learners=1,
+        num_iterations=step + 20,
+        resume_step=resume_step,
+        per_collector_stats={0: _snapshot(0, _Stage((step, step)))},
+        learner_payloads={0: _payload(step, None)},
+    )
+    aggregator = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=10)
+    first = aggregator.collect(source)
+    assert first.log_record is not None
+    assert "perf/updates_per_s" not in first.log_record.values
+    control.collector_steps += 10
+    source.learner_payloads[0] = _payload(step + 10, None)
+    second = aggregator.collect(source)
+    assert second.log_record.values["perf/updates_per_s"] == 10.0

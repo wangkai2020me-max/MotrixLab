@@ -86,23 +86,19 @@ def test_policy_frequency_gating_spans_update_calls() -> None:
     assert agent.update_idx == 11
 
 
-def test_nest_timing_path_merges_scalar_total_with_children_in_any_order() -> None:
-    from motrix_rl_builtin.fastsac.async_impl.stats import nest_timing_path
+def test_timing_node_preserves_explicit_totals_and_unknown_parent_durations() -> None:
+    from motrix_rl_builtin.fastsac.async_impl.stats import timing_node
 
-    # the collector emits a stage's scalar before its dotted sub-stages; the
-    # rebuild must fold it into a "total" instead of nesting under a float
-    tree: dict = {}
-    nest_timing_path(tree, ("physics",), 15.0)
-    nest_timing_path(tree, ("physics", "read"), 12.0)
-    assert tree == {"physics": {"total": 15.0, "read": 12.0}}
+    node = timing_node(
+        "update",
+        {"total": 9.0, "critic": {"total": 6.0, "backward": 4.0}, "actor": {"forward": 5.0}},
+    )
 
-    # reverse order must converge to the same tree
-    tree = {}
-    nest_timing_path(tree, ("physics", "read"), 12.0)
-    nest_timing_path(tree, ("physics",), 15.0)
-    assert tree == {"physics": {"total": 15.0, "read": 12.0}}
-
-    # stages without sub-stages stay scalar
-    tree = {}
-    nest_timing_path(tree, ("apply_action",), 1.5)
-    assert tree == {"apply_action": 1.5}
+    assert node.name == "update"
+    assert node.duration_ms == 9.0
+    critic, actor = node.children
+    assert critic.name == "critic" and critic.duration_ms == 6.0
+    assert actor.name == "actor" and actor.duration_ms is None
+    assert len(critic.children) == len(actor.children) == 1
+    assert critic.children[0].name == "backward" and critic.children[0].duration_ms == 4.0
+    assert actor.children[0].name == "forward" and actor.children[0].duration_ms == 5.0
