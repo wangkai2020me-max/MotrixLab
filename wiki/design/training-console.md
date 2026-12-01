@@ -121,15 +121,15 @@ APPO 增加一个小型的显示状态组件，建议放在实现包的 `console
 
 ### 3.2 日志窗口完全独立
 
-APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(key, value)` 只记录数值，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。`flush(step, env_steps=..., force=False)` 按调用方提供的 step 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。`scalars()` 立即分发已聚合 payload，不改变 host 窗口或其节拍；event 也立即发送。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
+APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(key, value)` 只记录数值，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。创建时 initial_iteration/initial_env_steps 定义恢复基线；`advance(iterations=1, env_steps=...)` 只累加非负增量，不自动输出。同一轮所有输出共享只读 iteration/env_steps 上下文；异步父进程按真实观测减当前 logger 计数推进，重复 poll 的增量为零。`flush(force=False)` 按内部 iteration 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。`scalars()` 立即按当前进度分发已聚合 payload，不改变 host 窗口或其节拍；event 默认当前 iteration，也可显式覆盖历史事件 iteration（例如延迟到达的 checkpoint 通知）。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
 
 APPO 仅保留无状态 key/value 映射：episode 样本用 mean，其余标量用 last；trainer 传 update_count 作为 step，最终迭代 force flush。保留现有 tags、step、env_steps 与窗口清空语义。显示窗口独立，不能 drain 或 clear 日志窗口。其他 provider 的现有 scalars 入口不强制迁移。
 
-异步轮询可能跳过 step 的整数倍。通用 `StepLogSchedule` 从 initial_step 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。TrainingLogger 的 host 窗口复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
+异步轮询可能跳过 step 的整数倍。通用 `IterationLogSchedule` 从 initial_iteration 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。TrainingLogger 的 host 窗口复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
 
 系统采样由 `motrix_rl.system_metrics.SystemSampler` 生成 UI 无关的 `SystemStats`；面板和 `motrix_rl.log.system_metrics.system_scalars` 各自映射同一观测，不以 TrainingPanelStats 作为日志输入。保持 provider 的输出范围：FastSAC 的 sys/* 仅发 live，APPO 不自动新增系统指标。
 
-设备侧 `TensorMetricWindow` 在创建时确定 mean/range 策略，在原设备累计 sum/count/min/max，drain 才转换 Python 标量；不得用每 update 的 float()/item() 替换而引入逐步 GPU 同步。FastSAC worker 的阶段时长使用共享 TimingWindow，输出节拍使用 StepLogSchedule，首份/首 update 完成通知显式强制发送。
+设备侧 `TensorMetricWindow` 在创建时确定 mean/range 策略，在原设备累计 sum/count/min/max，drain 才转换 Python 标量；不得用每 update 的 float()/item() 替换而引入逐步 GPU 同步。FastSAC worker 的阶段时长使用共享 TimingWindow，输出节拍使用 IterationLogSchedule，首份/首 update 完成通知显式强制发送。
 
 FastSAC sync 的 step 统一为完成采集批次数，env_steps=step*num_envs，interval 与最终输出使用完成批次语义，不保留旧零基日志偏移。恢复和 warmup/refill 的策略仍由算法决定。
 
@@ -194,3 +194,5 @@ FastSAC 已有 spawn 继承 stdout/stderr 文件描述符、child 内 logging �
 - 非 TTY 重定向验证节流和无 ANSI redraw 控制序列，并检查 worker 日志与最终失败摘要。
 - 真实 TTY 人工切换 1/2/3，分别在启动等待和训练期间 Ctrl+C，确认回显、光标和输入模式恢复。
 - CUDA 仅在真实硬件执行后报告支持证据，记录设备、执行模式、transport、命令及结果；不能以静态检查、CPU 冒烟或 skip 代替。
+
+训练日志公开 API 使用 iteration 表达算法主进度，env_steps 表达 transition 数。TensorBoard/live 的底层 step 字段由后端适配保留，checkpoint/IPC 原有 step 字段不受此命名迁移影响。

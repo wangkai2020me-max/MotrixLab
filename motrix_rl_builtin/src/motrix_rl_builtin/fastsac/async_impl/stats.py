@@ -18,7 +18,7 @@ from motrix_rl.console import TrainingPanelStats
 from motrix_rl.console.data import RateTracker
 from motrix_rl.console.panel import TimingNode
 from motrix_rl.console.timing import timing_nodes_from_paths
-from motrix_rl.log.schedule import StepLogSchedule
+from motrix_rl.log.schedule import IterationLogSchedule
 from motrix_rl.log.system_metrics import ROLLOUT_MEANS, system_scalars
 from motrix_rl.system_metrics import SystemSampler, SystemStats
 from motrix_rl.training_logger import TrainingLogger
@@ -168,8 +168,6 @@ class TrainingLogRecord:
     """One logging-window payload produced independently of terminal rendering."""
 
     values: Mapping[str, float]
-    step: int
-    env_steps: int
     placeholders: tuple[str, ...]
 
 
@@ -180,6 +178,7 @@ class AsyncTrainingStats:
     stats: TrainingPanelStats
     system: SystemStats
     step: int
+    env_steps: int
     warmup_done: bool
     updates: int
     log_record: TrainingLogRecord | None = None
@@ -205,7 +204,7 @@ class AsyncTrainingStatsAggregator:
         self._last_log_step = 0
         self._last_updates = 0
         self._last_weight_version = 0
-        self._log_schedule: StepLogSchedule | None = None
+        self._log_schedule: IterationLogSchedule | None = None
         self._was_warming = learning_starts > 0
 
     def collect(self, source: AsyncTrainingStatsSource) -> AsyncTrainingStats | None:
@@ -218,7 +217,7 @@ class AsyncTrainingStatsAggregator:
         self._num_iterations = source.num_iterations
         if self._log_schedule is None:
             self._last_log_step = source.resume_step
-            self._log_schedule = StepLogSchedule(self._logging_interval, initial_step=source.resume_step)
+            self._log_schedule = IterationLogSchedule(self._logging_interval, initial_iteration=source.resume_step)
             self._was_warming = source.resume_step < self._learning_starts
 
         collector_steps = source.control.collector_steps
@@ -315,8 +314,6 @@ class AsyncTrainingStatsAggregator:
         if self._log_schedule.due(step):
             log_record = TrainingLogRecord(
                 values=scalars,
-                step=step,
-                env_steps=collector_steps * (self._num_envs // self._num_collectors),
                 placeholders=() if last_stats.episodes else ROLLOUT_MEANS,
             )
             self.mark_logged(
@@ -329,6 +326,7 @@ class AsyncTrainingStatsAggregator:
             stats=panel_stats,
             system=system,
             step=step,
+            env_steps=collector_steps * (self._num_envs // self._num_collectors),
             warmup_done=warmup_done,
             updates=updates,
             log_record=log_record,
@@ -399,17 +397,19 @@ class AsyncTrainingStatsAggregator:
 
 
 def log_training_stats(training_log: TrainingLogger, sample: AsyncTrainingStats) -> None:
-    """Forward one normalized sample to TensorBoard/live training logging."""
+    """Advance parent progress on every poll, independently of scalar log windows."""
+    training_log.advance(
+        iterations=sample.step - training_log.iteration,
+        env_steps=sample.env_steps - training_log.env_steps,
+    )
     for notice in sample.checkpoint_notices:
-        training_log.event("checkpoint_saved", step=notice["step"], path=notice["path"])
+        training_log.event("checkpoint_saved", iteration=notice["step"], path=notice["path"])
     if sample.warmup_done:
-        training_log.event("warmup_done", step=sample.step)
+        training_log.event("warmup_done")
     if sample.log_record is not None:
         record = sample.log_record
         training_log.scalars(
             record.values,
-            record.step,
-            env_steps=record.env_steps,
             live_extra=lambda: system_scalars(sample.system),
             placeholders=record.placeholders,
         )

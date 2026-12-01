@@ -26,7 +26,11 @@ import pytest
 import torch
 import torch.utils.tensorboard
 from fastsac_async_mocks import ThreadSpawnContext
-from motrix_rl_builtin.fastsac.async_impl.stats import AsyncTrainingStatsAggregator, AsyncTrainingStatsSource
+from motrix_rl_builtin.fastsac.async_impl.stats import (
+    AsyncTrainingStatsAggregator,
+    AsyncTrainingStatsSource,
+    log_training_stats,
+)
 from motrix_rl_builtin.fastsac.wrap import FastSacStepResult
 
 from motrix_env_core.observations import ObservationGroupSpec, ObservationSpec
@@ -36,6 +40,7 @@ from motrix_rl.config import CheckpointConfig, LoggingConfig
 from motrix_rl.console.timing import timing_nodes_from_paths
 from motrix_rl.contracts import TrainerContext
 from motrix_rl.metrics import JsonlSink, MetricsLogger
+from motrix_rl.training_logger import TrainingLogger
 from motrix_rl.worker import Worker, WorkerError, WorkerHandle, WorkerPlacement, WorkerRuntime
 
 SYNC_TB_TAGS = {
@@ -711,6 +716,36 @@ def test_async_trainer_emits_tensorboard_tags_events_and_collector_env_steps(tmp
     for process in workers.ctx.processes:
         values = (*process.args, *process.arguments.values())
         assert not any(isinstance(value, (MetricsLogger, TrainerContext)) for value in values), process.name
+
+
+def test_async_logging_progress_tracks_repeated_and_skipped_polls(tmp_path):
+    metrics, sink = _logger(tmp_path)
+    training_log = TrainingLogger(tmp_path, metrics, initial_iteration=10, initial_env_steps=60)
+    control = SimpleNamespace(collector_steps=22)
+    source = AsyncTrainingStatsSource(
+        collector_data_queues=[],
+        learner_data_queue=queue.Queue(),
+        control=control,
+        num_envs=6,
+        num_collectors=2,
+        num_learners=1,
+        num_iterations=50,
+        resume_step=10,
+        per_collector_stats={0: _snapshot(0, _Stage((11, 11))), 1: _snapshot(1, _Stage((11, 11)))},
+        learner_payloads={0: _payload(11, None)},
+    )
+    aggregator = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=10)
+    try:
+        for collector_steps, expected in ((22, (11, 66)), (22, (11, 66)), (23, (11, 69)), (35, (17, 105))):
+            control.collector_steps = collector_steps
+            sample = aggregator.collect(source)
+            assert sample is not None and sample.log_record is None
+            log_training_stats(training_log, sample)
+            assert (training_log.iteration, training_log.env_steps) == expected
+        training_log.event("progress_observed")
+    finally:
+        training_log.close()
+    assert _events(sink) == [("progress_observed", 17)]
 
 
 def test_async_weight_publish_rate_uses_logging_window_baseline(monkeypatch):

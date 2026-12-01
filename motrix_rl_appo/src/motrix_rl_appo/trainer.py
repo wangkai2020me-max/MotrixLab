@@ -168,7 +168,8 @@ class AppoTrainer(TrainerBase):
                 context.run_dir,
                 context.metrics,
                 interval=context.logging.interval,
-                initial_step=checkpoint["iteration"] if checkpoint else 0,
+                initial_iteration=checkpoint["iteration"] if checkpoint else 0,
+                initial_env_steps=checkpoint["learner"]["global_step"] if checkpoint else 0,
                 reductions={"Train/mean_reward": "mean", "Train/mean_episode_length": "mean"},
             )
             resources.callback(training_log.close)
@@ -308,6 +309,10 @@ class AppoTrainer(TrainerBase):
                         iteration=learner.update_count,
                         env_steps=learner.global_step,
                     )
+                    training_log.advance(
+                        iterations=learner.update_count - training_log.iteration,
+                        env_steps=learner.global_step - training_log.env_steps,
+                    )
                     record_chunk_metrics(
                         training_log,
                         metrics,
@@ -318,7 +323,7 @@ class AppoTrainer(TrainerBase):
                         wall_s=time.monotonic() - started,
                     )
                     iteration = learner.update_count
-                    training_log.flush(iteration, env_steps=learner.global_step, force=iteration == cfg.max_iterations)
+                    training_log.flush(force=iteration == cfg.max_iterations)
                     if context.checkpoint.interval > 0 and iteration % context.checkpoint.interval == 0:
                         path = context.checkpoint_dir / f"checkpoint_{iteration}.pt"
                         self._save(learner, seed, path)

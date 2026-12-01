@@ -138,8 +138,6 @@ class Trainer(TrainerBase):
         async_options = cfg.trainer.async_options
         logging_interval = self._context.logging.interval
         save_interval = self._context.checkpoint.interval
-        # Parent-only: the live logger holds a thread and locks and never reaches the workers.
-        training_log = TrainingLogger(self._context.run_dir, self._context.metrics)
         train_started_at = time.perf_counter()
 
         if self._context.logging.backend != "tensorboard":
@@ -257,7 +255,16 @@ class Trainer(TrainerBase):
             is_resume = resume_step > 0
             control.resume_collector_steps(resume_step)
             control.global_step = resume_step
-            training_log.event("resumed", step=resume_step, path=str(self._resume_from), global_step=resume_step)
+
+        # Parent-only: the live logger holds a thread and locks and never reaches the workers.
+        training_log = TrainingLogger(
+            self._context.run_dir,
+            self._context.metrics,
+            initial_iteration=resume_step,
+            initial_env_steps=resume_step * num_envs,
+        )
+        if self._resume_from:
+            training_log.event("resumed", iteration=resume_step, path=str(self._resume_from), global_step=resume_step)
 
         ctx = mp.get_context("spawn")
         collector_data_queues = [ctx.Queue(maxsize=8) for _ in range(num_collectors)]
@@ -378,7 +385,7 @@ class Trainer(TrainerBase):
                     control.set_stop()
                     training_log.event(
                         "worker_crashed",
-                        step=control.collector_steps // num_collectors,
+                        iteration=control.collector_steps // num_collectors,
                         worker=worker.name,
                         exitcode=worker.exitcode,
                         error_log=worker_logs[worker.name].relative_to(self._context.run_dir).as_posix(),
@@ -515,7 +522,7 @@ class Trainer(TrainerBase):
                 boot.start()
                 while not stats_source.data_ready():
                     for notice in stats_source.drain():
-                        training_log.event("checkpoint_saved", step=notice["step"], path=notice["path"])
+                        training_log.event("checkpoint_saved", iteration=notice["step"], path=notice["path"])
                     # A run shorter than replay warmup may end without an
                     # update payload; let normal shutdown collect its result.
                     if all(not p.is_alive for p in p_learners):
@@ -532,7 +539,7 @@ class Trainer(TrainerBase):
                 learning_starts=cfg.agent.learning_starts,
                 logging_interval=logging_interval,
             )
-            training_log.event("run_started", step=resume_step, workers=len(expected))
+            training_log.event("run_started", iteration=resume_step, workers=len(expected))
         except BaseException:
             control.set_stop()
             handshake.release()
@@ -582,7 +589,12 @@ class Trainer(TrainerBase):
                 pass
             try:
                 wall_time_s = time.perf_counter() - train_started_at
-                total_env_steps = control.collector_steps * per_collector_envs
+                collector_steps = control.collector_steps
+                total_env_steps = collector_steps * per_collector_envs
+                training_log.advance(
+                    iterations=collector_steps // num_collectors - training_log.iteration,
+                    env_steps=total_env_steps - training_log.env_steps,
+                )
                 annotate_run(
                     self._context.run_dir,
                     performance={
@@ -601,7 +613,7 @@ class Trainer(TrainerBase):
         # The primary learner wrote the final checkpoint before exiting cleanly.
         final_path = checkpoints.final_checkpoint_path(self._context.checkpoint_format, self._context.run_dir)
         if final_path.exists():
-            training_log.event("checkpoint_saved", step=control.collector_steps // num_collectors, path=str(final_path))
+            training_log.event("checkpoint_saved", path=str(final_path))
 
     # ------------------------------------------------------------------ play
     def play(self, policy: str) -> None:

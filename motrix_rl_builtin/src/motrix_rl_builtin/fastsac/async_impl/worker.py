@@ -32,7 +32,7 @@ from motrix_env_core.renderer import RenderConfig
 from motrix_rl import checkpoints
 from motrix_rl.console.data import TimingWindow
 from motrix_rl.console.panel import TimingNode
-from motrix_rl.log.schedule import StepLogSchedule
+from motrix_rl.log.schedule import IterationLogSchedule
 from motrix_rl.numa import pin_worker_cpus, resolve_worker_cpus
 from motrix_rl.worker import Worker
 from motrix_rl_builtin.fastsac.agent import FastSacAgent
@@ -462,7 +462,7 @@ class LearnerWorker(Worker):
             last_log_time = start_time
             train_started = False
             first_payload = True
-            log_schedule = StepLogSchedule(self.logging_interval, initial_step=resume_step)
+            log_schedule = IterationLogSchedule(self.logging_interval, initial_iteration=resume_step)
             next_save = ((resume_step // self.save_interval) + 1) * self.save_interval if self.save_interval > 0 else 0
             timing = TimingWindow()
             phase_keys: set[str] = set()

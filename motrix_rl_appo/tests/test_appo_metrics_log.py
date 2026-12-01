@@ -12,7 +12,11 @@ from motrix_rl.training_logger import TrainingLogger
 
 def test_chunk_metrics_preserve_tags_and_episode_sample_weighting(monkeypatch) -> None:
     emitted = []
-    monkeypatch.setattr(TrainingLogger, "scalars", lambda self, values, step, **kw: emitted.append((values, step, kw)))
+    monkeypatch.setattr(
+        TrainingLogger,
+        "scalars",
+        lambda self, values: emitted.append((values, self.iteration, {"env_steps": self.env_steps})),
+    )
     window = TrainingLogger(
         "unused",
         MetricsLogger.disabled(),
@@ -31,7 +35,8 @@ def test_chunk_metrics_preserve_tags_and_episode_sample_weighting(monkeypatch) -
             queue_depth=3,
             wall_s=2.0,
         )
-    window.flush(2, env_steps=128)
+    window.advance(iterations=2, env_steps=128)
+    window.flush()
     values, step, metadata = emitted[0]
     assert learner_metrics == {"loss": 0.25}
     assert values == {

@@ -16,7 +16,7 @@ from motrix_rl.console import TrainingPanelSession, TrainingPanelStats
 from motrix_rl.console.data import RateTracker
 from motrix_rl.contracts import TrainerBase, TrainerContext
 from motrix_rl.device import resolve_default_device
-from motrix_rl.log.schedule import StepLogSchedule
+from motrix_rl.log.schedule import IterationLogSchedule
 from motrix_rl.log.system_metrics import ROLLOUT_MEANS, system_scalars
 from motrix_rl.system_metrics import SystemSampler
 from motrix_rl.training_logger import TrainingLogger
@@ -105,19 +105,24 @@ class Trainer(TrainerBase):
             raise ValueError("FastSAC supports only the 'tensorboard' logging backend.")
 
         run_dir = self._context.run_dir
-        training_log = TrainingLogger(run_dir, self._context.metrics)
+        env = self._make_env(self._context.num_envs, render=self._render)
+        agent = self._make_agent(env)
+        num_iterations = self._rlcfg.trainer.num_learning_iterations
+        if self._resume_from:
+            ckpt = torch.load(self._resume_from, map_location=agent.device, weights_only=False)
+            agent.load_state_dict(ckpt, load_optimizers=True)
+        training_log = TrainingLogger(
+            run_dir,
+            self._context.metrics,
+            initial_iteration=agent.global_step,
+            initial_env_steps=agent.global_step * self._context.num_envs,
+        )
 
         try:
-            env = self._make_env(self._context.num_envs, render=self._render)
-            agent = self._make_agent(env)
-            num_iterations = self._rlcfg.trainer.num_learning_iterations
-
             if self._resume_from:
-                ckpt = torch.load(self._resume_from, map_location=agent.device, weights_only=False)
-                agent.load_state_dict(ckpt, load_optimizers=True)
                 print(f"[motrix.fastsac sync] resumed from {self._resume_from} at global_step={agent.global_step}")
                 training_log.event(
-                    "resumed", step=agent.global_step, path=str(self._resume_from), global_step=agent.global_step
+                    "resumed", iteration=agent.global_step, path=str(self._resume_from), global_step=agent.global_step
                 )
                 if agent.global_step >= num_iterations:
                     print(
@@ -130,7 +135,7 @@ class Trainer(TrainerBase):
                 f"[motrix.fastsac sync] training '{self._env_name}' on {agent.device} "
                 f"num_envs={env.num_envs} iters={num_iterations} (from {agent.global_step})"
             )
-            training_log.event("run_started", step=agent.global_step)
+            training_log.event("run_started", iteration=agent.global_step)
 
             def _record_periodic_checkpoint(path) -> None:
                 # Record each periodic checkpoint as the latest resumable training
@@ -172,7 +177,7 @@ class Trainer(TrainerBase):
                 checkpoint_format=self._context.checkpoint_format,
             )
             print(f"[motrix.fastsac sync] saved checkpoint to {ckpt_path}")
-            training_log.event("checkpoint_saved", step=agent.global_step, path=str(ckpt_path))
+            training_log.event("checkpoint_saved", path=str(ckpt_path))
         finally:
             # Close on failure too, so buffered TensorBoard events are flushed.
             training_log.close()
@@ -211,7 +216,7 @@ class Trainer(TrainerBase):
         start_time = time.monotonic()
         last_log_step = agent.global_step
         initial_iteration = agent.global_step
-        schedule = StepLogSchedule(logging_interval, initial_step=initial_iteration)
+        schedule = IterationLogSchedule(logging_interval, initial_iteration=initial_iteration)
         rate = RateTracker()
         rate.update(initial_iteration, now=start_time)
         # per-iter phase timing accumulators (collector vs learner), reset each log window
@@ -237,7 +242,7 @@ class Trainer(TrainerBase):
                 t0 = time.perf_counter()
                 warming = local < cfg.learning_starts
                 if cfg.learning_starts > 0 and local == cfg.learning_starts:
-                    training_log.event("warmup_done", step=agent.global_step)
+                    training_log.event("warmup_done")
                 if warming and not is_resume:
                     actions = torch.empty(agent.num_envs, agent.act_dim, device=device).uniform_(-1.0, 1.0)
                     actions = actions * agent.actor.action_scale + agent.actor.action_bias
@@ -277,6 +282,7 @@ class Trainer(TrainerBase):
 
                 local += 1
                 agent.global_step += 1
+                training_log.advance(env_steps=agent.num_envs)
                 final_step = agent.global_step >= num_iterations
                 if schedule.due(agent.global_step) or final_step:
                     now = time.monotonic()
@@ -346,8 +352,6 @@ class Trainer(TrainerBase):
                         scalars["perf/env_steps_per_s"] = sps
                     training_log.scalars(
                         scalars,
-                        agent.global_step,
-                        env_steps=agent.global_step * agent.num_envs,
                         live_extra=lambda: system_scalars(system),
                         placeholders=() if episode_stats.episodes else ROLLOUT_MEANS,
                     )
@@ -360,7 +364,7 @@ class Trainer(TrainerBase):
                         path = Path(self._context.checkpoint_dir) / f"model_{agent.global_step:07d}.pt"
                         torch.save(agent.state_dict(), path)
                         record_checkpoint(path)
-                        training_log.event("checkpoint_saved", step=agent.global_step, path=str(path))
+                        training_log.event("checkpoint_saved", iteration=agent.global_step, path=str(path))
                         last_checkpoint_path = str(path)
                         panel.checkpoint(str(path))
 

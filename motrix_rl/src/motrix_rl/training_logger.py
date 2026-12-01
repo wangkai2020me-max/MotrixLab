@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from motrix_rl.log.schedule import StepLogSchedule
+from motrix_rl.log.schedule import IterationLogSchedule
 from motrix_rl.metrics import MetricsLogger
 
 logger = logging.getLogger(__name__)
@@ -48,21 +48,43 @@ class TrainingLogger:
         live: MetricsLogger,
         *,
         interval: int = 1,
-        initial_step: int = 0,
+        initial_iteration: int = 0,
+        initial_env_steps: int = 0,
         reductions: Mapping[str, Reduction] | None = None,
         default_reduction: Reduction = "last",
     ) -> None:
+        self._iteration = initial_iteration
+        self._env_steps = initial_env_steps
         self._log_dir = Path(log_dir)
         self.live = live
         self._tensorboard: Any = None
         self._tensorboard_opened = False
-        self._schedule = StepLogSchedule(interval, initial_step=initial_step)
+        self._schedule = IterationLogSchedule(interval, initial_iteration=initial_iteration)
         self._reductions = dict(reductions or {})
         self._default_reduction = default_reduction
         for reduction in (default_reduction, *self._reductions.values()):
             if reduction not in ("mean", "last"):
                 raise ValueError(f"Unsupported metric reduction: {reduction!r}")
         self._metrics: dict[str, _Metric] = {}
+
+    @property
+    def iteration(self) -> int:
+        return self._iteration
+
+    @property
+    def env_steps(self) -> int:
+        return self._env_steps
+
+    def advance(self, *, iterations: int = 1, env_steps: int) -> None:
+        """Add completed progress, not absolute counters; zero deltas are valid.
+
+        Async observers pass differences from their current logger context.
+        This never writes metrics or advances the logging interval by itself.
+        """
+        if iterations < 0 or env_steps < 0:
+            raise ValueError("Logger progress increments must be nonnegative")
+        self._iteration += iterations
+        self._env_steps += env_steps
 
     def record(self, key: str, value: float | Iterable[float]) -> None:
         """Accumulate host samples with construction-time mean/last policy.
@@ -84,25 +106,23 @@ class TrainingLogger:
                 metric.value = sample
                 metric.count = 1
 
-    def flush(self, step: int, *, env_steps: int, force: bool = False) -> None:
+    def flush(self, *, force: bool = False) -> None:
         """Emit buffered host metrics on boundary crossings or force.
 
         Success clears samples and advances cadence; failure retains them.
         Already-aggregated scalars/event calls bypass this window entirely.
         """
-        if not self._metrics or (not force and not self._schedule.due(step)):
+        if not self._metrics or (not force and not self._schedule.due(self._iteration)):
             return
         values = {key: metric.value / metric.count for key, metric in self._metrics.items()}
-        self.scalars(values, step, env_steps=env_steps)
+        self.scalars(values)
         self._metrics.clear()
-        self._schedule.mark_logged(step)
+        self._schedule.mark_logged(self._iteration)
 
     def scalars(
         self,
         values: Mapping[str, float],
-        step: int,
         *,
-        env_steps: int,
         live_extra: Callable[[], Mapping[str, float]] | None = None,
         placeholders: Collection[str] = (),
     ) -> None:
@@ -118,16 +138,16 @@ class TrainingLogger:
         tensorboard = self._open_tensorboard()
         if tensorboard is not None:
             for tag, value in values.items():
-                tensorboard.add_scalar(tag, value, step)
+                tensorboard.add_scalar(tag, value, self._iteration)
         if self.live.enabled:
             live = {key: value for key, value in values.items() if key not in placeholders}
             if live_extra is not None:
                 live.update(live_extra())
-            self.live.scalars(live, step, env_steps=env_steps)
+            self.live.scalars(live, self._iteration, env_steps=self._env_steps)
 
-    def event(self, name: str, step: int | None = None, **data: Any) -> None:
+    def event(self, name: str, iteration: int | None = None, **data: Any) -> None:
         """Report a named event such as ``checkpoint_saved``; events go live only."""
-        self.live.event(name, step, **data)
+        self.live.event(name, self._iteration if iteration is None else iteration, **data)
 
     def close(self) -> None:
         """Close TensorBoard safely; never implicitly emit pending host metrics."""
