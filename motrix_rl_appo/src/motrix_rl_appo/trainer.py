@@ -40,7 +40,7 @@ from motrix_rl_appo.collector import CollectorWorker
 from motrix_rl_appo.config import AppoCfg
 from motrix_rl_appo.history import ChunkHistory
 from motrix_rl_appo.learner import APPOLearner
-from motrix_rl_appo.metrics import TIMING_KEYS, AppoMetricsState, AppoObservation, StageTimings, timing_values
+from motrix_rl_appo.metrics import TIMING_KEYS, AppoObservation, StageTimings, observation_values
 from motrix_rl_appo.networks import build_actor
 from motrix_rl_appo.transport import (
     CollectorConnection,
@@ -259,10 +259,6 @@ class AppoTrainer(TrainerBase):
                     ring_connection = ring
                 history = ChunkHistory(dims.obs_history, dims.critic_history, dims.critic_uses_policy)
                 startup_rx.send(CollectorConnection(ring_connection, weights, sender.params, str(chunk_device)))
-                metrics_state = AppoMetricsState(
-                    initial_iteration=learner.update_count,
-                    initial_env_steps=learner.global_step,
-                )
                 output = TrainingMetrics(
                     training_log,
                     panel,
@@ -315,8 +311,8 @@ class AppoTrainer(TrainerBase):
                         timings=StageTimings(ingest_s, optimize_s, weight_publish_s, update_s),
                         queue_depth=ring.size(),
                     )
-                    metrics_state.observe(observation)
-                    output.record(metrics_state.snapshot().scalars | timing_values(observation))
+                    output.record_episodes(record.returns, record.lengths)
+                    output.record(observation_values(observation))
                     output.advance(
                         iterations=learner.update_count - training_log.iteration,
                         env_steps=learner.global_step - training_log.env_steps,

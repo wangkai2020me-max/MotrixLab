@@ -65,3 +65,28 @@ def test_training_start_excludes_boot_time_from_both_output_rates(monkeypatch):
     assert frames[0].steps_per_second == 10.0
     assert frames[0].initial_iteration == 40
     assert frames[0].iteration == 42
+
+
+def test_recent_episodes_shared_between_outputs_and_survive_flushes(monkeypatch):
+    emitted, frames = [], []
+    monkeypatch.setattr(TrainingLogger, "_emit", lambda self, values: emitted.append(values))
+    panel = TrainingPanelSession(interval_seconds=0)
+    monkeypatch.setattr(panel, "submit", lambda stats, **kwargs: frames.append(stats))
+    log = TrainingLogger("unused", MetricsLogger.disabled(), interval=2, initial_iteration=40, initial_env_steps=400)
+    output = TrainingMetrics(
+        log, panel, total_iterations=50, initial_iteration=40, initial_env_steps=400, recent_episodes=2
+    )
+    output.record_episodes([], [])
+    output.advance(env_steps=4)
+    output.flush()
+    assert frames[-1].mean_return is None
+    output.record_episodes([1.0, 3.0, 5.0], [10, 30, 50])
+    output.advance(env_steps=4)
+    output.flush()
+    assert emitted[-1]["episode/recent_return_mean"] == frames[-1].mean_return == 4.0
+    assert emitted[-1]["episode/completed"] == frames[-1].episodes == 3
+    output.record_episodes([], [])
+    output.advance(env_steps=4)
+    output.flush(force=True)
+    assert emitted[-1]["episode/recent_return_mean"] == frames[-1].mean_return == 4.0
+    assert frames[-1].episodes == 3  # no duplicated observations from output flushes

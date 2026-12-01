@@ -3,11 +3,11 @@
 
 """One recording entry point for independently scheduled logs and terminal output."""
 
+import time
 from collections.abc import Iterable, Mapping
 from typing import Any
-import time
 
-from motrix_rl.console.data import RateTracker
+from motrix_rl.console.data import EpisodeWindow, RateTracker
 from motrix_rl.console.panel import TrainingPanelSession
 from motrix_rl.log.accumulator import Reduction
 from motrix_rl.log.system_metrics import system_scalars
@@ -32,7 +32,9 @@ class TrainingMetrics:
         initial_env_steps: int = 0,
         reductions: Mapping[str, Reduction] | None = None,
         system_logging: bool = False,
+        recent_episodes: int = 100,
     ) -> None:
+        self._episodes = EpisodeWindow(max_episodes=recent_episodes)
         self._env_rate = RateTracker()
         self._iteration_rate = RateTracker()
         now = time.monotonic()
@@ -74,6 +76,20 @@ class TrainingMetrics:
             self._pending = True
         self._logger.record(values)
         self._panel.record(values)
+
+    def record_episodes(self, returns: Iterable[float], lengths: Iterable[float]) -> None:
+        """Consume newly completed episodes once and publish a shared recent mean.
+
+        This window survives both output flushes. Empty increments preserve the
+        last recent mean; no episode history is inferred from resumed counters.
+        """
+        self._episodes.add(returns, lengths)
+        snapshot = self._episodes.snapshot()
+        values = {"episode/completed": float(snapshot.episodes)}
+        if snapshot.mean_return is not None:
+            values["episode/recent_return_mean"] = snapshot.mean_return
+            values["episode/recent_length_mean"] = snapshot.mean_length
+        self.record(values)
 
     def advance(self, *, iterations: int = 1, env_steps: int) -> None:
         self._logger.advance(iterations=iterations, env_steps=env_steps)
