@@ -137,13 +137,19 @@ FastSAC sync 的 step 统一为完成采集批次数，env_steps=step*num_envs�
 
 `motrix_rl.collector_stats.CollectorStats` 是可重复读取的最新观测快照，不是 APPO 每 chunk 消费一次的增量记录。`episodes` 是本次 collector 调用的累计完成数，mean_return/mean_episode_length 来自生产方最近回合窗口，不能用累计数作为均值权重；无回合样本用 None，真实非有限观测保留。reward_terms/timings 为报告窗口，env_metrics/diagnostics 为最新值。生产方创建独立映射副本，跨进程发送完整 dataclass 与 TimingNode 树。
 
-`CollectorStatsTracker` 维护最近 N 个完成回合与累计计数，reward terms 按报告窗口求均值，timing 每次 `record_timings` 表示一个成功采集批次（未执行阶段显式记零）。snapshot 清空 reward/timing 窗口但保留最近回合、累计计数与最新 env/diagnostics；环境 profiler 已算好的 ms 均值通过 snapshot 的显式覆盖参数加入，不二次平均。collector 只提交普通数值，core 不读环境或算法字段。
+`CollectorStatsTracker` 维护最近 N 个完成回合与累计计数，reward terms 按报告窗口求均值，timing 每次 `record_timings` 表示一个成功采集批次（未执行阶段显式记零）。snapshot 清空 reward/timing 窗口但保留最近回合、累计计数与最新 env/diagnostics；绑定的 PerfTimingWindow 将原生 profiler 子树合入快照，不二次平均、不经过路径字典覆盖参数。collector 提供普通数值及明确的 core Perf 对象，core 不读取算法私有字段。
 
 `CollectorStatsTracker` 构造时绑定 collector_id、num_envs/device 与最近回合窗口长度；record_step 接收原始 rewards、显式 episode_done、reward_terms 和环境 metrics，统一维护逐环境 return/length、完成回合窗口及报告窗口。完成行向量化导出后清零；reset(env_ids) 只丢弃指定未完成轨迹，不改变累计完成数/最近窗口，不 reset 环境、不 bootstrap、不读取具体 env。snapshot 不清逐环境未完成轨迹。FastSAC 负责从结果中提取 terminated|truncated 和原始 reward，再提交观测。
 
 启用 `collect_episode_deltas=True` 后，tracker 独立积累完成回合原始样本，`take_episodes()` 消费一次；snapshot/reset 均不消费此增量。APPO 使用增量构造 chunk sideband，保持日志区间按 episode 加权均值；环境 metrics 仍在 chunk 末尾归约一次，避免额外逐步设备同步。默认快照模式不保存无限增长的增量历史。
 
 FastSAC 保留等权 collector 均值、episodes 求和、policy_lag 取最大值的现有策略；policy_lag 位于 diagnostics，不成为 core 的算法专属字段。日志边界将缺失均值转换为 NaN 占位以保留 TensorBoard tags/live placeholders 语义；面板直接接收 None。快照重复读取不得重复累积 episode 或进入增量 mean 日志窗口。
+
+### 3.4 统一环境 profiler 采样
+
+ArrayEnv 在基类中无条件拥有 core Perf，RL 适配器使用明确 ArrayEnv 类型和直接 perf 属性。`PerfTimingWindow` 借用 Perf 并独占其报告窗口：显式 start 清空历史并 enable，采样 snapshot 的 step 根后 reset，close 恢复原 enabled 状态；不在活动 scope 内操作。该窗口不与其他 reset 消费者共享同一 Perf。
+
+PerfNode 直接递归转 TimingNode，ns 转 ms，保留所有层级与显式父耗时。环境 step 子阶段挂入 collector 自测 env_step 下，保持外层 wall duration 为该父节点分母，不将各子阶段相加或丢弃深层节点。无 step 样本时不伪造子节点。learner IPC 直接传 TimingNode tuple，取消嵌套字典 total 保留键和算法私有树转换。
 
 ## 4. Worker 输出隔离
 

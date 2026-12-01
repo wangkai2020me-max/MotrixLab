@@ -86,19 +86,64 @@ def test_policy_frequency_gating_spans_update_calls() -> None:
     assert agent.update_idx == 11
 
 
-def test_timing_node_preserves_explicit_totals_and_unknown_parent_durations() -> None:
-    from motrix_rl_builtin.fastsac.async_impl.stats import timing_node
+def test_learner_timing_payload_preserves_explicit_and_unknown_parent_durations() -> None:
+    from queue import Queue
 
-    node = timing_node(
-        "update",
-        {"total": 9.0, "critic": {"total": 6.0, "backward": 4.0}, "actor": {"forward": 5.0}},
+    from motrix_rl_builtin.fastsac.async_impl.stats import AsyncTrainingStatsAggregator, AsyncTrainingStatsSource
+
+    from motrix_rl.collector_stats import CollectorStats
+    from motrix_rl.console.panel import TimingNode
+
+    timings = (
+        TimingNode(
+            "update",
+            9.0,
+            (
+                TimingNode("critic", 6.0, (TimingNode("backward", 4.0),)),
+                TimingNode("actor", None, (TimingNode("forward", 5.0),)),
+            ),
+        ),
+    )
+    source = AsyncTrainingStatsSource(
+        collector_data_queues=[],
+        learner_data_queue=Queue(),
+        control=SimpleNamespace(collector_steps=1),
+        num_envs=1,
+        num_collectors=1,
+        num_learners=1,
+        num_iterations=2,
+        resume_step=0,
+        per_collector_stats={
+            0: CollectorStats(
+                collector_id=0,
+                mean_return=None,
+                mean_episode_length=None,
+                episodes=0,
+                reward_terms={},
+                env_metrics={},
+                diagnostics={"policy_lag": 0.0},
+                timings=(),
+            )
+        },
+        learner_payloads={
+            0: {
+                "rank": 0,
+                "training_started": True,
+                "updates": 1,
+                "learn_ms": 10.0,
+                "learn_pct": 50.0,
+                "learner_timing": timings,
+                "buffer_size": 1,
+                "buffer_capacity": 2,
+                "metrics": None,
+                "checkpoint_path": None,
+            }
+        },
     )
 
-    assert node.name == "update"
-    assert node.duration_ms == 9.0
-    critic, actor = node.children
-    assert critic.name == "critic" and critic.duration_ms == 6.0
-    assert actor.name == "actor" and actor.duration_ms is None
-    assert len(critic.children) == len(actor.children) == 1
-    assert critic.children[0].name == "backward" and critic.children[0].duration_ms == 4.0
-    assert actor.children[0].name == "forward" and actor.children[0].duration_ms == 5.0
+    sample = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=1).collect(source)
+
+    assert sample is not None
+    learner = sample.stats.timings[1]
+    assert learner.name == "learner" and learner.duration_ms == 10.0
+    assert learner.children is timings

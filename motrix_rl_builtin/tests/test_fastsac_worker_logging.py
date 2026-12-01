@@ -11,7 +11,10 @@ from motrix_rl_builtin.fastsac.async_impl import worker
 
 
 @pytest.mark.parametrize("resume_step", [0, 10])
-def test_learner_reports_initial_and_first_update_without_shifting_aligned_windows(tmp_path, monkeypatch, resume_step):
+@pytest.mark.parametrize("update_total", [2.0, None])
+def test_learner_reports_initial_and_first_update_without_shifting_aligned_windows(
+    tmp_path, monkeypatch, resume_step, update_total
+):
     control = SimpleNamespace(collector_steps=resume_step, stop=False)
     control.set_stop = lambda: setattr(control, "stop", True)
     agent = SimpleNamespace(
@@ -41,7 +44,7 @@ def test_learner_reports_initial_and_first_update_without_shifting_aligned_windo
             if step < resume_step + 2:
                 return False
             self.update_idx += 1
-            self.agent._last_update_timing_ms = {"total": 2.0}
+            self.agent._last_update_timing_ms = {} if update_total is None else {"total": update_total}
             if step % 2 == 0:
                 self.agent._last_update_timing_ms["actor"] = 8.0
             return True
@@ -105,5 +108,11 @@ def test_learner_reports_initial_and_first_update_without_shifting_aligned_windo
     assert not first["training_started"] and first["learn_ms"] == 0.0
     assert first_update["training_started"] and first_update["metrics"] == {"loss": 1.0}
     # Sparse actor timings count only actual actor samples, not every train/drain call.
-    assert aligned["learner_timing"]["update"] == pytest.approx({"actor": 8.0, "publish": 3.0, "total": 5.0})
+    timings = aligned["learner_timing"]
+    assert isinstance(timings, tuple)
+    assert [node.name for node in timings] == ["drain", "update"]
+    update = timings[-1]
+    assert update.duration_ms == (None if update_total is None else update_total + 3.0)
+    assert [node.name for node in update.children] == ["actor", "publish"]
+    assert [node.duration_ms for node in update.children] == pytest.approx([8.0, 3.0])
     assert aligned["learn_ms"] == pytest.approx(1.0)

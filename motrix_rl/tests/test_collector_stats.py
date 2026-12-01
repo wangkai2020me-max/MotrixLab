@@ -38,15 +38,13 @@ def test_tracker_retains_recent_episodes_but_resets_report_windows() -> None:
     env["height"] = 9.0
     tracker.record_timings({"collect": 0.010, "sync": 0.004})
     tracker.record_timings({"collect": 0.020, "sync": 0.0})
-    first = tracker.snapshot(timing_overrides_ms={"env_step.physics": 1.5})
+    first = tracker.snapshot()
     assert first.collector_id == 3 and first.episodes == 3
     assert first.mean_return == 4.0 and first.mean_episode_length == 40.0
     assert first.reward_terms == {"a": 3.0, "b": 2.0}
     durations = {node.name: node.duration_ms for node in first.timings}
     assert durations["collect"] == pytest.approx(15.0)
     assert durations["sync"] == pytest.approx(2.0)  # denominator includes skipped polls
-    physics = next(node for node in first.timings if node.name == "env_step")
-    assert physics.duration_ms is None and physics.children[0].duration_ms == 1.5
     second = tracker.snapshot()
     assert second.episodes == first.episodes and second.mean_return == first.mean_return
     assert second.reward_terms == {}

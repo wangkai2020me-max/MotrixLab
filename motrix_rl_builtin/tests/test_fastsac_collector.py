@@ -36,6 +36,7 @@ class _CpuEnv:
     """Wrapper stand-in: the collector reads the original env via ``.env``."""
 
     def __init__(self):
+        self.perf = Perf()
         self.num_envs = _NUM_ENVS
         self.last_actions = None
 
@@ -308,15 +309,17 @@ def test_collector_reports_env_step_substage_timing() -> None:
     substages = {node.name: node for node in env_step.children}
     assert set(substages) == {"apply_action", "physics"}
     assert substages["apply_action"].duration_ms >= 0.0
-    # Only the first sub-stage level is reported: a parent's total already
-    # includes its children, deeper paths are dropped at the stats layer.
-    assert all(node.children == () for node in env_step.children)
+    # Preserve nested scopes without adding their cost to the inclusive parent.
+    assert substages["physics"].children[0].name == "read"
+    assert substages["physics"].children[0].duration_ms >= 0.0
     # Sub-stage aggregation is windowed like the other timings.
     assert env.perf.snapshot() == ()
     next_stats = collector.snapshot_stats()
     assert all(node.duration_ms == 0.0 for node in next_stats.timings)
     next_env_step = next(node for node in next_stats.timings if node.name == "env_step")
     assert next_env_step.children == ()
+    collector.close()
+    assert not env.perf.enabled
 
 
 def test_collector_uses_resolved_device_without_config_re_resolution() -> None:
@@ -432,6 +435,7 @@ class _BackpressureEnv(_CpuEnv):
     num_envs = 2
 
     def __init__(self):
+        self.perf = Perf()
         self.steps = 0
         self.outputs = None
 

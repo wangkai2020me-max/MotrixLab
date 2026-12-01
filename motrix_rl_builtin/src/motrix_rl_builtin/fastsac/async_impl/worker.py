@@ -24,7 +24,6 @@ import traceback
 from multiprocessing.queues import Queue
 from pathlib import Path
 from queue import Empty, Full
-from typing import Any
 
 import numpy as np
 import torch
@@ -34,6 +33,7 @@ from motrix_env_core.registry import EnvBuildSpec
 from motrix_env_core.renderer import RenderConfig
 from motrix_rl import checkpoints
 from motrix_rl.console.data import TimingWindow
+from motrix_rl.console.panel import TimingNode
 from motrix_rl.device import resolve_default_device
 from motrix_rl.log.process_logging import configure_process_logging
 from motrix_rl.log.schedule import StepLogSchedule
@@ -195,6 +195,8 @@ def run_collector_process(
 ) -> None:
     role = f"collector[{collector_id}]"
     _install_graceful_sigint(control)
+    env: FastSacEnvWrap | None = None
+    collector: Collector | None = None
     try:
         log_dir = Path(run_dir) / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -301,6 +303,12 @@ def run_collector_process(
         raise
     finally:
         control.set_stop()  # signal the learner if the collector exits for any reason
+        try:
+            if collector is not None:
+                collector.close()
+        finally:
+            if env is not None:
+                env.close()
 
 
 # ------------------------------------------------------------------ learner process
@@ -577,16 +585,30 @@ def run_learner_process(
                     # started".
                     metrics_log = learner.agent.window_metrics.stats_and_reset()
                 learn_pct = 100.0 * timing.total_seconds("train") / max(now - last_log_time, 1e-9)
-                learner_items: dict[str, Any] = {
-                    key: timing.mean_ms(key) for key in ("drain", "ring wait", "gate wait") if key in phase_keys
-                }
-                update_items = {key: timing.mean_ms(f"update.{key}") for key in sorted(breakdown_keys)}
-                if update_items:
-                    # publish is a child stage of the learner update in the
-                    # panel, so include it in the displayed update total too.
-                    if "publish" in update_items and "total" in update_items:
-                        update_items["total"] += update_items["publish"]
-                    learner_items["update"] = update_items
+                learner_items = [
+                    TimingNode(key, timing.mean_ms(key))
+                    for key in ("drain", "ring wait", "gate wait")
+                    if key in phase_keys
+                ]
+                if breakdown_keys:
+                    # The measured agent total excludes publication; keep the
+                    # parent unknown when no total was sampled, never sum stages.
+                    update_ms = (
+                        timing.mean_ms("update.total") + timing.mean_ms("update.publish")
+                        if "total" in breakdown_keys
+                        else None
+                    )
+                    learner_items.append(
+                        TimingNode(
+                            "update",
+                            update_ms,
+                            tuple(
+                                TimingNode(key, timing.mean_ms(f"update.{key}"))
+                                for key in sorted(breakdown_keys)
+                                if key != "total"
+                            ),
+                        )
+                    )
                 payload = {
                     "rank": rank,
                     "updates": learner.update_idx,
@@ -594,7 +616,7 @@ def run_learner_process(
                     "metrics": metrics_log,
                     "learn_ms": timing.mean_ms("train"),
                     "learn_pct": learn_pct,
-                    "learner_timing": learner_items,
+                    "learner_timing": tuple(learner_items),
                     "buffer_size": agent.rb.num_stored * agent.num_envs,
                     "buffer_capacity": agent.rb.buffer_size * agent.num_envs,
                     # bare RingCursors (IPC transport) carry no size; the

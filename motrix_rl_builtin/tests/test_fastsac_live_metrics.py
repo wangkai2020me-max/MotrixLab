@@ -425,7 +425,7 @@ def _payload(step: int, checkpoint_path: str | None) -> dict:
         "metrics": None if warming else {"qf_loss": 0.25, "actor_loss": -1.5},
         "learn_ms": 1.0,
         "learn_pct": 40.0,
-        "learner_timing": {},
+        "learner_timing": (),
         "buffer_size": 6,
         "buffer_capacity": 12,
         "ring_fill": [1, 2],

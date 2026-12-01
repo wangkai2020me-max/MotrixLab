@@ -112,6 +112,9 @@ def test_fastsac_clips_actions_for_sim_backend() -> None:
 
 class _AsyncEnv:
     def __init__(self, cfg: EnvCfg, num_envs: int = 1, backend=None) -> None:
+        from motrix_env_core.perf import Perf
+
+        self.perf = Perf()
         self._cfg = cfg
         self._num_envs = num_envs
         self._device = torch.device("cpu")

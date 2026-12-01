@@ -23,23 +23,10 @@ from motrix_rl.log.system_metrics import ROLLOUT_MEANS, system_scalars
 from motrix_rl.system_metrics import SystemSampler, SystemStats
 from motrix_rl.training_logger import TrainingLogger
 
-TimingTree = dict[str, "float | TimingTree"]
-
 
 def timing_mean(values: list[float]) -> float:
     """Mean of a non-empty timing sample list (ms)."""
     return sum(values) / len(values)
-
-
-def timing_node(name: str, value: float | TimingTree) -> TimingNode:
-    """Convert a worker timing subtree, preserving only its explicit total."""
-    if isinstance(value, dict):
-        return TimingNode(
-            name,
-            value.get("total"),
-            tuple(timing_node(key, child) for key, child in value.items() if key != "total"),
-        )
-    return TimingNode(name, value)
 
 
 @dataclass(frozen=True)
@@ -101,7 +88,7 @@ class LearnerPayload(TypedDict, total=False):
     updates: int
     learn_ms: float | None
     learn_pct: float
-    learner_timing: TimingTree
+    learner_timing: tuple[TimingNode, ...]
     buffer_size: float
     buffer_capacity: float
     metrics: dict[str, float] | None
@@ -274,7 +261,7 @@ class AsyncTrainingStatsAggregator:
                     TimingNode(
                         rank_key,
                         payload["learn_ms"],
-                        tuple(timing_node(key, value) for key, value in payload["learner_timing"].items()),
+                        payload["learner_timing"],
                     )
                 )
         system = self._system_sampler.sample()

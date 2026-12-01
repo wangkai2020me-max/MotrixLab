@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from motrix_env_core.perf import Perf, PerfNode
 from motrix_rl.console.panel import TimingNode
 
 
@@ -39,3 +40,50 @@ def timing_nodes_from_paths(values: Mapping[str, float]) -> tuple[TimingNode, ..
             branch = branch.children[name]
         branch.duration_ms = duration_ms
     return tuple(child.to_node(name) for name, child in root.children.items())
+
+
+def timing_node_from_perf(node: PerfNode) -> TimingNode:
+    """Preserve every profiler scope and its own per-call mean, converting ns to ms."""
+    return TimingNode(node.name, node.mean_ns / 1e6, tuple(timing_node_from_perf(child) for child in node.children))
+
+
+class PerfTimingWindow:
+    """Exclusive consumer of a borrowed Perf's reporting window.
+
+    start clears pre-window samples and enables profiling; snapshot consumes
+    completed scopes and resets the profiler. close restores the original
+    enabled state, never closes the environment. No other consumer may reset
+    this profiler while the window owns it. Operations require inactive scopes.
+    """
+
+    def __init__(self, perf: Perf, *, root: str = "step", parent: str = "env_step") -> None:
+        self._perf = perf
+        self._root = root
+        self.parent = parent
+        self._was_enabled = perf.enabled
+        self._started = False
+
+    def start(self) -> None:
+        if self._started:
+            return
+        self._perf.reset()
+        self._perf.enable()
+        self._started = True
+
+    def snapshot(self) -> tuple[TimingNode, ...]:
+        if not self._started:
+            return ()
+        roots = self._perf.snapshot()
+        children = next((node.children for node in roots if node.name == self._root), ())
+        result = tuple(timing_node_from_perf(child) for child in children)
+        self._perf.reset()
+        return result
+
+    def close(self) -> None:
+        if not self._started:
+            return
+        if self._was_enabled:
+            self._perf.enable()
+        else:
+            self._perf.disable()
+        self._started = False

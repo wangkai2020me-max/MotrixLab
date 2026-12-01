@@ -11,7 +11,7 @@ import torch
 
 from motrix_rl.console.data import EpisodeWindow
 from motrix_rl.console.panel import TimingNode
-from motrix_rl.console.timing import timing_nodes_from_paths
+from motrix_rl.console.timing import PerfTimingWindow, timing_nodes_from_paths
 
 
 @dataclass(frozen=True)
@@ -69,7 +69,9 @@ class CollectorStatsTracker:
         device: torch.device,
         recent_episodes: int = 100,
         collect_episode_deltas: bool = False,
+        perf_window: PerfTimingWindow | None = None,
     ) -> None:
+        self._perf_window = perf_window
         self._returns = torch.zeros(num_envs, device=device)
         self._lengths = torch.zeros(num_envs, device=device, dtype=torch.long)
         self._collect_episode_deltas = collect_episode_deltas
@@ -149,17 +151,27 @@ class CollectorStatsTracker:
             self._timing_sums[key] = self._timing_sums.get(key, 0.0) + value
         self._timing_count += 1
 
-    def snapshot(self, *, timing_overrides_ms: Mapping[str, float] | None = None) -> CollectorStats:
+    def snapshot(self) -> CollectorStats:
         """Copy observations and reset report windows, retaining recent episodes.
 
-        Already-averaged profiler timings override matching paths without
-        entering this tracker's batch denominator. Known timing paths remain
-        present with zero duration when a report window has no new batches.
+        Profiler sub-scopes are consumed as a tree, not averaged again. Their
+        parent duration remains the collector's own inclusive wall measurement.
         """
         episodes = self._episodes.snapshot()
         timing_ms = {key: seconds * 1000.0 / max(self._timing_count, 1) for key, seconds in self._timing_sums.items()}
-        if timing_overrides_ms is not None:
-            timing_ms.update(timing_overrides_ms)
+        timings = timing_nodes_from_paths(timing_ms)
+        if self._perf_window is not None:
+            children = self._perf_window.snapshot()
+            if children:
+                parent = self._perf_window.parent
+                timings = (
+                    tuple(
+                        TimingNode(node.name, node.duration_ms, children) if node.name == parent else node
+                        for node in timings
+                    )
+                    if any(node.name == parent for node in timings)
+                    else (*timings, TimingNode(parent, None, children))
+                )
         result = CollectorStats(
             collector_id=self._collector_id,
             episodes=episodes.episodes,
@@ -168,7 +180,7 @@ class CollectorStatsTracker:
             reward_terms={key: value / self._reward_count for key, value in self._reward_sums.items()},
             env_metrics=dict(self._env_metrics),
             diagnostics=dict(self._diagnostics),
-            timings=timing_nodes_from_paths(timing_ms),
+            timings=timings,
         )
         self._reward_sums.clear()
         self._reward_count = 0

@@ -20,6 +20,7 @@ import torch
 from torch import nn
 
 from motrix_rl.collector_stats import CollectorStats, CollectorStatsTracker
+from motrix_rl.console.timing import PerfTimingWindow
 from motrix_rl_builtin.fastsac.async_impl.transport import (
     Control,
     FinalObsPayload,
@@ -85,12 +86,7 @@ class Collector:
         self.control = control
         self.collector_id = collector_id
         self.is_resume = is_resume
-        # Env-internal step profiling (Perf on the wrapped env, when present)
-        # feeds the panel's env_step sub-stage tree. ``env.env`` is the
-        # FastSacEnvWrap contract for reaching the original environment.
-        self._env_perf = getattr(env.env, "perf", None)
-        if self._env_perf is not None:
-            self._env_perf.enable()
+        self._perf_window = PerfTimingWindow(env.env.perf)
         self._learning_starts = acfg.learning_starts
 
         self.actor = Actor(
@@ -144,13 +140,16 @@ class Collector:
         # rollout state
         self.obs = None
         self.critic_obs = None
-        self.stats = CollectorStatsTracker(collector_id, num_envs=self.num_envs, device=self.env_device)
+        self.stats = CollectorStatsTracker(
+            collector_id, num_envs=self.num_envs, device=self.env_device, perf_window=self._perf_window
+        )
         self._sync_stage_seconds = {"sync.wait_writer": 0.0, "sync.host_snapshot": 0.0, "sync.actor_load": 0.0}
         self._wait_started: float | None = None
 
     def reset(self) -> None:
         self.obs, self.critic_obs = self.env.reset()
         self.stats.reset()
+        self._perf_window.start()
 
     def _autocast(self):
         if self._amp_enabled:
@@ -289,12 +288,10 @@ class Collector:
 
     # ------------------------------------------------------------------ stats
     def snapshot_stats(self) -> CollectorStats:
-        """Report framework-maintained windows plus environment profiler observations."""
-        env_timings: dict[str, float] = {}
-        if self._env_perf is not None:
-            for path, mean_ms in self._env_perf.stage_mean_ms("step").items():
-                if "." not in path:
-                    env_timings[f"env_step.{path}"] = mean_ms
-            self._env_perf.reset()
+        """Report framework-maintained observation and profiler windows."""
         self.stats.set_diagnostics({"policy_lag": float(self.policy_lag)})
-        return self.stats.snapshot(timing_overrides_ms=env_timings)
+        return self.stats.snapshot()
+
+    def close(self) -> None:
+        """Release profiling ownership without closing the borrowed environment."""
+        self._perf_window.close()
