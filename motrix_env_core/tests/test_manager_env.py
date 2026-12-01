@@ -1315,6 +1315,8 @@ def test_nonflattened_group_history_matches_observation_spec(length: int) -> Non
     env.initialize()
     shape = (4,) if length == 0 else (length, 4)
     assert env.observation_spec.policy.space.shape == shape
+    assert env.observation_spec.policy.frame_space.shape == (4,)
+    assert env.observation_spec.policy.history_length == max(1, length)
     assert env.state.obs.policy.shape == (2, *shape)
     env.step(torch.full((2, 1), 0.1))
     final = env.observation_manager.preview(torch.tensor([1]))

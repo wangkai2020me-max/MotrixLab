@@ -122,7 +122,23 @@ class ObservationGroupEntry:
         return (*self.terms[0].output_shape[:-1], sum(term.output_shape[-1] for term in self.terms))
 
     @property
+    def frame_history_length(self) -> int | None:
+        """Uniform unflattened term windows share one chronological frame buffer."""
+        first = self.terms[0]
+        if first.history_length > 0 and all(
+            not term.flatten_history_dim and term.history_length == first.history_length for term in self.terms
+        ):
+            return first.history_length
+        return None
+
+    @property
     def observation_spec(self) -> ObservationGroupSpec:
+        if self.frame_history_length is not None:
+            return ObservationGroupSpec(
+                gym.spaces.Box(-np.inf, np.inf, (self.size,), dtype=np.float32),
+                self.frame_history_length,
+                flatten_history_dim=False,
+            )
         if len(self.terms) == 1:
             term = self.terms[0]
             return ObservationGroupSpec(
@@ -229,6 +245,7 @@ class ObservationManager:
     def __init__(self, groups: dict[str, ObservationGroupEntry], num_envs: int) -> None:
         self.groups = groups
         self.num_envs = num_envs
+        self._frame_history_lengths = {name: group.frame_history_length for name, group in groups.items()}
         self.spec = ObservationSpec({name: group.observation_spec for name, group in groups.items()})
         self._frame_spec = ObservationSpec(
             {
@@ -249,11 +266,16 @@ class ObservationManager:
             else _SwapObsBuffer((self._zeros(self._frame_spec), self._zeros(self._frame_spec)))
         )
         self._scratch = self._zeros(self._frame_spec)
+        self._frame_history = {
+            name: torch.zeros((num_envs, self._frame_history_lengths[name], group.size), dtype=torch.float32)
+            for name, group in groups.items()
+            if self._frame_history_lengths[name] is not None and self._frame_history_lengths[name] > 1
+        }
         self._history = {
             (name, term.name): torch.zeros((num_envs, term.history_length, term.size), dtype=torch.float32)
             for name, group in groups.items()
             for term in group.terms
-            if term.history_length > 1
+            if term.history_length > 1 and self._frame_history_lengths[name] is None
         }
 
     def bind_observe_kernel(self, observe_kernel: Callable[[EnvObs], None]) -> None:
@@ -295,6 +317,13 @@ class ObservationManager:
         frame = self._scratch
         output = self._stack_buffer.current
         for name, group in self.groups.items():
+            frame_history_length = self._frame_history_lengths[name]
+            if frame_history_length is not None:
+                window = repeat_observation(frame[name][reset], frame_history_length)
+                if frame_history_length > 1:
+                    self._frame_history[name][reset] = window
+                output[name][reset] = window
+                continue
             parts = []
             offset = 0
             for term in group.terms:
@@ -315,6 +344,16 @@ class ObservationManager:
         """Publish exactly one control-step endpoint, repeat-filling new episodes."""
         self._observe_kernel(self.frame_output)
         for name, group in self.groups.items():
+            frame_history_length = self._frame_history_lengths[name]
+            if frame_history_length is not None:
+                values = self.frame_output[name]
+                if frame_history_length > 1:
+                    window = self._frame_history[name]
+                    window.copy_(append_observation(window, values, self._history_reset))
+                else:
+                    window = values.unsqueeze(1)
+                self.observation[name].copy_(window)
+                continue
             parts = []
             offset = 0
             for term in group.terms:
@@ -334,6 +373,15 @@ class ObservationManager:
         self._observe_kernel(self._scratch)
         stacked = {}
         for name, group in self.groups.items():
+            frame_history_length = self._frame_history_lengths[name]
+            if frame_history_length is not None:
+                values = self._scratch[name][env_ids]
+                stacked[name] = (
+                    append_observation(self._frame_history[name][env_ids], values)
+                    if frame_history_length > 1
+                    else values.unsqueeze(1)
+                )
+                continue
             parts = []
             offset = 0
             for term in group.terms:

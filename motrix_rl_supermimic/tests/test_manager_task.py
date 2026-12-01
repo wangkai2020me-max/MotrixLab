@@ -172,7 +172,7 @@ def make_task(world_state: WorldStateManager | None = None) -> ImaginedTask:
     return ImaginedTask(cfg.for_imagined(), "cpu")
 
 
-@pytest.mark.parametrize("kind", ["mixed", "nonflat", "goal_history"])
+@pytest.mark.parametrize("kind", ["mixed", "term_major", "goal_history", "goal_nonflat"])
 def test_imagined_task_rejects_unsupported_temporal_layouts(kind: str) -> None:
     cfg = replace(FixtureTaskCfg(), world_model_state={"state": _FixtureStateCfg(term=SimStateTerm(4))})
     if kind == "mixed":
@@ -184,12 +184,22 @@ def test_imagined_task_rejects_unsupported_temporal_layouts(kind: str) -> None:
 
         cfg.observations["policy"] = MixedPolicy()
         message = "multi-term history"
-    elif kind == "nonflat":
-        cfg.observations["policy"].task.history_length = 2
-        cfg.observations["policy"].task.flatten_history_dim = False
-        message = "flattened"
-    else:
+    elif kind == "term_major":
+
+        @configclass
+        class TermMajorPolicy(ManagerObservationGroupCfg):
+            history_length: int = 3
+            first: ObservationTermCfg = _ObsCfg(size=2, fn=policy)
+            second: ObservationTermCfg = _ObsCfg(size=1, fn=value)
+
+        cfg.observations["policy"] = TermMajorPolicy()
+        message = "term-major"
+    elif kind == "goal_history":
         cfg.observations["goal"].task.history_length = 2
+        message = "goal observation"
+    else:
+        cfg.observations["goal"].task.history_length = 1
+        cfg.observations["goal"].task.flatten_history_dim = False
         message = "goal observation"
     with pytest.raises(ValueError, match=message):
         ImaginedTask(cfg.for_imagined(), "cpu")

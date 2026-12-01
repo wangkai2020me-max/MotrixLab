@@ -181,12 +181,20 @@ class ImaginedTask:
                 if name not in groups:
                     raise ValueError(f"MBRL requires observation group {name!r}")
             for name, group in groups.items():
-                if len(group.output_shape) != 1:
-                    raise ValueError(f"MBRL observation group {name!r} must be flattened")
-                if len(group.terms) > 1 and any(term.history_length > 1 for term in group.terms):
-                    raise ValueError(f"MBRL imagined observations do not support multi-term history: {name!r}")
+                # Only frame-major group histories can be reconstructed from
+                # replay and advanced one frame at a time during imagination.
+                if (
+                    len(group.terms) > 1
+                    and any(term.history_length > 1 for term in group.terms)
+                    and group.frame_history_length is None
+                ):
+                    raise ValueError(
+                        f"MBRL imagined observations do not support mixed or term-major multi-term history: {name!r}"
+                    )
             if any(term.history_length > 1 for term in groups["goal"].terms):
                 raise ValueError("MBRL goal observation must not contain temporal history")
+            if len(groups["goal"].output_shape) != 1:
+                raise ValueError("MBRL goal observation must be flat")
             action_space = Box(
                 np.concatenate([term.action_space.low for term in actions.values()]),
                 np.concatenate([term.action_space.high for term in actions.values()]),
