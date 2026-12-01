@@ -312,11 +312,11 @@ class AppoTrainer(TrainerBase):
                     metrics_state.observe(observation)
                     console.record(observation)
                     console.refresh()
+                    record_metrics(training_log, metrics_state.snapshot(), observation)
                     training_log.advance(
                         iterations=learner.update_count - training_log.iteration,
                         env_steps=learner.global_step - training_log.env_steps,
                     )
-                    record_metrics(training_log, metrics_state.snapshot(), observation)
                     iteration = learner.update_count
                     training_log.flush(force=iteration == cfg.max_iterations)
                     if context.checkpoint.interval > 0 and iteration % context.checkpoint.interval == 0:

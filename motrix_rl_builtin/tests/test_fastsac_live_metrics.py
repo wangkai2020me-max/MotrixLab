@@ -29,6 +29,7 @@ from fastsac_async_mocks import ThreadSpawnContext
 from motrix_rl_builtin.fastsac.async_impl.stats import (
     AsyncTrainingStatsAggregator,
     AsyncTrainingStatsSource,
+    aggregate_collector_stats,
     log_training_stats,
 )
 from motrix_rl_builtin.fastsac.wrap import FastSacStepResult
@@ -163,14 +164,8 @@ def _event(sink: _RecordingSink, name: str) -> dict:
     return record["data"]
 
 
-def _assert_live_matches_tensorboard(
-    sink: _RecordingSink, writer: _RecordingWriter, *, no_episode_steps: tuple[int, ...] = ()
-) -> None:
-    """Each TB log point has one live point: the same tags and values plus fixed ``sys/*`` keys.
-
-    The one difference: at ``no_episode_steps`` (no episode has ended yet) the
-    rollout means are a NaN placeholder that TensorBoard keeps and live leaves out.
-    """
+def _assert_live_matches_tensorboard(sink: _RecordingSink, writer: _RecordingWriter) -> None:
+    """Live and TensorBoard share observed keys and values, apart from system metrics."""
     log_points: list[tuple[int, dict[str, float]]] = []
     for tag, value, step in writer.scalars:
         if not log_points or log_points[-1][0] != step or tag in log_points[-1][1]:
@@ -180,12 +175,9 @@ def _assert_live_matches_tensorboard(
     assert [r["step"] for r in records] == [step for step, _ in log_points]
     for record, (step, tensorboard) in zip(records, log_points):
         live = record["data"]
-        placeholders = ROLLOUT_MEANS if step in no_episode_steps else set()
-        assert {key for key in live if not key.startswith("sys/")} == set(tensorboard) - placeholders
+        assert {key for key in live if not key.startswith("sys/")} == set(tensorboard)
         assert all(SYS_KEY.match(key) for key in live if key.startswith("sys/"))
         for tag, value in tensorboard.items():
-            if tag in placeholders:
-                continue
             assert live[tag] == (None if math.isnan(value) else pytest.approx(value)), tag
 
 
@@ -300,7 +292,7 @@ def test_sync_trainer_emits_lifecycle_events(tmp_path, monkeypatch):
 
     assert _events(sink) == [
         ("run_started", 0),
-        ("warmup_done", 3),  # learning_starts iterations in
+        ("warmup_done", 4),  # learning_starts iterations in
         ("checkpoint_saved", 4),
         ("checkpoint_saved", 8),
     ]
@@ -310,12 +302,11 @@ def test_sync_trainer_emits_lifecycle_events(tmp_path, monkeypatch):
     ]
 
 
-def test_sync_trainer_leaves_placeholder_rollout_means_out_of_live(tmp_path, monkeypatch):
+def test_sync_trainer_omits_missing_rollout_means(tmp_path, monkeypatch):
     sink, writer = _train_sync(tmp_path, monkeypatch, logging_interval=1)
 
-    # No episode has ended at step 1: TensorBoard keeps its NaN, live leaves the keys out
-    # instead of spending their one nonfinite event on the placeholder.
-    assert all(math.isnan(v) for tag, v, step in writer.scalars if tag in ROLLOUT_MEANS and step == 1)
+    # Missing observations are absent in both outputs, not nonfinite samples.
+    assert not any(tag in ROLLOUT_MEANS and step == 1 for tag, _, step in writer.scalars)
     first = next(r for r in sink.records if r["kind"] == "scalars")
     assert first["step"] == 1 and not ROLLOUT_MEANS & set(first["data"])
     assert "nonfinite" not in {name for name, _ in _events(sink)}
@@ -341,7 +332,7 @@ def test_sync_trainer_reports_resume(tmp_path, monkeypatch):
     assert _events(sink) == [
         ("resumed", 4),
         ("run_started", 4),
-        ("warmup_done", 7),  # warmup restarts on resume: the replay buffer is empty
+        ("warmup_done", 8),  # warmup restarts on resume: the replay buffer is empty
         ("checkpoint_saved", 8),
     ]
     assert [(r["step"], r["axes"]["env_steps"]) for r in sink.records if r["kind"] == "scalars"] == [(6, 18), (8, 24)]
@@ -670,7 +661,7 @@ def test_async_panel_reports_zero_throughput_after_collection_stalls(monkeypatch
         per_collector_stats={0: None},
         learner_payloads={0: None},
     )
-    aggregator = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=10)
+    aggregator = AsyncTrainingStatsAggregator(learning_starts=0)
 
     first = aggregator.collect(source)
     second = aggregator.collect(source)
@@ -720,7 +711,7 @@ def test_async_trainer_emits_tensorboard_tags_events_and_collector_env_steps(tmp
 
 def test_async_logging_progress_tracks_repeated_and_skipped_polls(tmp_path):
     metrics, sink = _logger(tmp_path)
-    training_log = TrainingLogger(tmp_path, metrics, initial_iteration=10, initial_env_steps=60)
+    training_log = TrainingLogger(tmp_path, metrics, interval=10, initial_iteration=10, initial_env_steps=60)
     control = SimpleNamespace(collector_steps=22)
     source = AsyncTrainingStatsSource(
         collector_data_queues=[],
@@ -734,12 +725,12 @@ def test_async_logging_progress_tracks_repeated_and_skipped_polls(tmp_path):
         per_collector_stats={0: _snapshot(0, _Stage((11, 11))), 1: _snapshot(1, _Stage((11, 11)))},
         learner_payloads={0: _payload(11, None)},
     )
-    aggregator = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=10)
+    aggregator = AsyncTrainingStatsAggregator(learning_starts=0)
     try:
         for collector_steps, expected in ((22, (11, 66)), (22, (11, 66)), (23, (11, 69)), (35, (17, 105))):
             control.collector_steps = collector_steps
             sample = aggregator.collect(source)
-            assert sample is not None and sample.log_record is None
+            assert sample is not None and sample.scalars
             log_training_stats(training_log, sample)
             assert (training_log.iteration, training_log.env_steps) == expected
         training_log.event("progress_observed")
@@ -748,7 +739,7 @@ def test_async_logging_progress_tracks_repeated_and_skipped_polls(tmp_path):
     assert _events(sink) == [("progress_observed", 17)]
 
 
-def test_async_weight_publish_rate_uses_logging_window_baseline(monkeypatch):
+def test_async_weight_publish_rate_uses_observation_baseline(monkeypatch):
     from motrix_rl_builtin.fastsac.async_impl import stats as async_stats
 
     monkeypatch.setattr(async_stats, "time", SimpleNamespace(monotonic=iter((0.0, 1.0, 2.0, 3.0)).__next__))
@@ -769,21 +760,21 @@ def test_async_weight_publish_rate_uses_logging_window_baseline(monkeypatch):
         per_collector_stats={0: None},
         learner_payloads={0: None},
     )
-    aggregator = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=10)
+    aggregator = AsyncTrainingStatsAggregator(learning_starts=0)
 
     first = aggregator.collect(source)
-    assert first is not None and first.log_record is not None
+    assert first is not None and first.scalars
 
     control.collector_steps = 15
     source.learner_payloads[0] = _payload(15, None)
     middle = aggregator.collect(source)
-    assert middle is not None and middle.log_record is None
+    assert middle is not None and middle.scalars
 
     control.collector_steps = 20
     source.learner_payloads[0] = _payload(20, None)
     final = aggregator.collect(source)
-    assert final is not None and final.log_record is not None
-    assert final.log_record.values["async/weight_publishes_per_iter"] == 1.0
+    assert final is not None and final.scalars
+    assert final.scalars["async/weight_publishes_per_iter"] == 1.0
 
 
 @pytest.mark.parametrize("live", [True, False])
@@ -857,6 +848,9 @@ def test_async_trainer_reports_checkpoints_saved_after_the_last_log_window(tmp_p
 
     trainer.train()
 
+    records = [record for record in sink.records if record["kind"] == "scalars"]
+    assert records[-1]["step"] == 14
+    assert records[-1]["axes"]["env_steps"] == 84
     checkpoint_dir = tmp_path / "checkpoints"
     assert _paths(sink) == [
         (str(checkpoint_dir / "model_0000010.pt"), 10),
@@ -866,10 +860,20 @@ def test_async_trainer_reports_checkpoints_saved_after_the_last_log_window(tmp_p
     ]
 
 
-def test_async_trainer_leaves_placeholder_rollout_means_out_of_live(tmp_path, monkeypatch):
+def test_collector_aggregation_keeps_real_nan_among_finite_observations():
+    stats = aggregate_collector_stats(
+        {
+            0: _snapshot(0, _Stage((10, 10), mean_return=1.0)),
+            1: _snapshot(1, _Stage((10, 10), mean_return=math.nan)),
+        }
+    )
+    assert math.isnan(stats.mean_return)
+
+
+def test_async_trainer_omits_missing_rollout_means(tmp_path, monkeypatch):
     sink = _RecordingSink(tmp_path / "metrics.jsonl")
     stages = [
-        _Stage((10, 10), episodes=0),  # nothing finished yet: NaN placeholders
+        _Stage((10, 10), episodes=0),  # nothing finished yet: missing means
         _Stage((20, 20)),
         _Stage((30, 30), mean_return=math.nan),  # a real divergence
     ]
@@ -878,7 +882,7 @@ def test_async_trainer_leaves_placeholder_rollout_means_out_of_live(tmp_path, mo
 
     trainer.train()
 
-    _assert_live_matches_tensorboard(sink, writer, no_episode_steps=(10,))
+    _assert_live_matches_tensorboard(sink, writer)
     scalars = {r["step"]: r["data"] for r in sink.records if r["kind"] == "scalars"}
     assert not ROLLOUT_MEANS & set(scalars[10])
     assert scalars[20]["rollout/mean_return"] == pytest.approx(1.5)
@@ -907,11 +911,11 @@ def test_async_update_rate_baselines_first_observation_not_historical_updates(mo
         per_collector_stats={0: _snapshot(0, _Stage((step, step)))},
         learner_payloads={0: _payload(step, None)},
     )
-    aggregator = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=10)
+    aggregator = AsyncTrainingStatsAggregator(learning_starts=0)
     first = aggregator.collect(source)
-    assert first.log_record is not None
-    assert "perf/updates_per_s" not in first.log_record.values
+    assert first.scalars
+    assert "perf/updates_per_s" not in first.scalars
     control.collector_steps += 10
     source.learner_payloads[0] = _payload(step + 10, None)
     second = aggregator.collect(source)
-    assert second.log_record.values["perf/updates_per_s"] == 10.0
+    assert second.scalars["perf/updates_per_s"] == 10.0

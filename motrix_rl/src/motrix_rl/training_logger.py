@@ -12,7 +12,7 @@ builds its scalars once and never talks to either output directly. See
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -52,7 +52,9 @@ class TrainingLogger:
         initial_env_steps: int = 0,
         reductions: Mapping[str, Reduction] | None = None,
         default_reduction: Reduction = "last",
+        live_only_prefixes: tuple[str, ...] = (),
     ) -> None:
+        self._live_only_prefixes = live_only_prefixes
         self._iteration = initial_iteration
         self._env_steps = initial_env_steps
         self._log_dir = Path(log_dir)
@@ -107,51 +109,38 @@ class TrainingLogger:
                     metric.value = sample
                     metric.count = 1
 
-    def flush(
-        self,
-        *,
-        force: bool = False,
-        live_extra: Callable[[], Mapping[str, float]] | None = None,
-        placeholders: Collection[str] = (),
-    ) -> None:
-        """Emit buffered host metrics on boundary crossings or force.
+    def due(self) -> bool:
+        """Query cadence without consuming it or requiring recorded metrics.
 
-        Success clears samples and advances cadence; failure retains them.
-        Events bypass the metric window. live_extra/placeholders apply only to
-        this output's backend dispatch; they never enter aggregation state.
+        Use before expensive device-to-host conversion; repeated queries are
+        harmless. A flush without samples does not advance this boundary.
         """
-        if not self._metrics or (not force and not self._schedule.due(self._iteration)):
+        return self._schedule.due(self._iteration)
+
+    def flush(self, *, force: bool = False) -> None:
+        """Write recorded metrics if due, or force the final report.
+
+        Only a successful dispatch clears samples and advances cadence. Partial
+        backend output is not transactional: retry can duplicate earlier writes.
+        """
+        if not self._metrics or (not force and not self.due()):
             return
         values = {key: metric.value / metric.count for key, metric in self._metrics.items()}
-        self._emit(values, live_extra=live_extra, placeholders=placeholders)
+        self._emit(values)
         self._metrics.clear()
         self._schedule.mark_logged(self._iteration)
 
-    def _emit(
-        self,
-        values: Mapping[str, float],
-        *,
-        live_extra: Callable[[], Mapping[str, float]] | None = None,
-        placeholders: Collection[str] = (),
-    ) -> None:
-        """Immediately dispatch a pre-aggregated payload; bypass buffering and cadence.
-
-        *live_extra* returns scalars sent live only (host samples TensorBoard
-        never had); it is called only when live metrics are on.
-        *placeholders* names keys whose value is not defined yet, such as a NaN
-        mean before the first episode ends: TensorBoard still gets them, live
-        leaves them out so its once-per-key ``nonfinite`` event stays free for a
-        real divergence.
-        """
-        tensorboard = self._open_tensorboard()
-        if tensorboard is not None:
-            for tag, value in values.items():
-                tensorboard.add_scalar(tag, value, self._iteration)
+    def _emit(self, values: Mapping[str, float]) -> None:
+        tensorboard_values = {
+            key: value for key, value in values.items() if not key.startswith(self._live_only_prefixes)
+        }
+        if tensorboard_values:
+            tensorboard = self._open_tensorboard()
+            if tensorboard is not None:
+                for tag, value in tensorboard_values.items():
+                    tensorboard.add_scalar(tag, value, self._iteration)
         if self.live.enabled:
-            live = {key: value for key, value in values.items() if key not in placeholders}
-            if live_extra is not None:
-                live.update(live_extra())
-            self.live.scalars(live, self._iteration, env_steps=self._env_steps)
+            self.live.scalars(values, self._iteration, env_steps=self._env_steps)
 
     def event(self, name: str, iteration: int | None = None, **data: Any) -> None:
         """Report a named event such as ``checkpoint_saved``; events go live only."""

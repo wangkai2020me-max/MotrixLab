@@ -481,6 +481,73 @@ class LearnerWorker(Worker):
             if self.control.stop:
                 return
 
+            def publish_stats(step: int) -> None:
+                nonlocal last_log_time, first_payload
+                now = time.monotonic()
+                warming = step < agent.cfg.learning_starts
+                metrics_log = None
+                if train_started and not warming:
+                    # Window-aggregated diagnostics only (means + extremes
+                    # since the last log window): single-update events between
+                    # log points stay visible, mirroring holosoma's averaged
+                    # meter logging. train_started just gates "training
+                    # started".
+                    metrics_log = learner.agent.window_metrics.stats_and_reset()
+                learn_pct = 100.0 * timing.total_seconds("train") / max(now - last_log_time, 1e-9)
+                learner_items = [
+                    TimingNode(key, timing.mean_ms(key))
+                    for key in ("drain", "ring wait", "gate wait")
+                    if key in phase_keys
+                ]
+                if breakdown_keys:
+                    # The measured agent total excludes publication; keep the
+                    # parent unknown when no total was sampled, never sum stages.
+                    update_ms = (
+                        timing.mean_ms("update.total") + timing.mean_ms("update.publish")
+                        if "total" in breakdown_keys
+                        else None
+                    )
+                    learner_items.append(
+                        TimingNode(
+                            "update",
+                            update_ms,
+                            tuple(
+                                TimingNode(key, timing.mean_ms(f"update.{key}"))
+                                for key in sorted(breakdown_keys)
+                                if key != "total"
+                            ),
+                        )
+                    )
+                payload = {
+                    "rank": self.rank,
+                    "updates": learner.update_idx,
+                    "training_started": train_started,
+                    "metrics": metrics_log,
+                    "learn_ms": timing.mean_ms("train"),
+                    "learn_pct": learn_pct,
+                    "learner_timing": tuple(learner_items),
+                    "buffer_size": agent.rb.num_stored * agent.num_envs,
+                    "buffer_capacity": agent.rb.buffer_size * agent.num_envs,
+                    # bare RingCursors (IPC transport) carry no size; the
+                    # wrapped GpuIpcTransitionRing lives in this worker.
+                    "ring_fill": [None if isinstance(ring, RingCursors) else ring.size() for ring in self.all_rings],
+                    "weight_version": max((tx.version for tx in weight_txs), default=None),
+                    "checkpoint_path": last_checkpoint_path,
+                }
+                # Never block the training loop on a slow panel consumer:
+                # drop the window's payload if the queue is full (the next
+                # window's numbers supersede it anyway).
+                try:
+                    self.learner_data_queue.put_nowait(payload)
+                except Full:
+                    pass
+                last_log_time = now
+                first_payload = False
+                timing.reset()
+                phase_keys.clear()
+                breakdown_keys.clear()
+                log_schedule.mark_logged(step)
+
             # Each collector runs until its own counter reaches num_iterations; the
             # aggregate (sum) therefore reaches num_iterations * num_collectors.
             total_collector_steps = self.num_iterations * num_collectors
@@ -538,72 +605,7 @@ class LearnerWorker(Worker):
                     # handoff must not wait an entire user logging interval.
                     # One compact payload per log window to the parent (panel +
                     # TensorBoard live there; see train.py). All ranks send.
-                    now = time.monotonic()
-                    warming = step < agent.cfg.learning_starts
-                    metrics_log = None
-                    if train_started and not warming:
-                        # Window-aggregated diagnostics only (means + extremes
-                        # since the last log window): single-update events between
-                        # log points stay visible, mirroring holosoma's averaged
-                        # meter logging. train_started just gates "training
-                        # started".
-                        metrics_log = learner.agent.window_metrics.stats_and_reset()
-                    learn_pct = 100.0 * timing.total_seconds("train") / max(now - last_log_time, 1e-9)
-                    learner_items = [
-                        TimingNode(key, timing.mean_ms(key))
-                        for key in ("drain", "ring wait", "gate wait")
-                        if key in phase_keys
-                    ]
-                    if breakdown_keys:
-                        # The measured agent total excludes publication; keep the
-                        # parent unknown when no total was sampled, never sum stages.
-                        update_ms = (
-                            timing.mean_ms("update.total") + timing.mean_ms("update.publish")
-                            if "total" in breakdown_keys
-                            else None
-                        )
-                        learner_items.append(
-                            TimingNode(
-                                "update",
-                                update_ms,
-                                tuple(
-                                    TimingNode(key, timing.mean_ms(f"update.{key}"))
-                                    for key in sorted(breakdown_keys)
-                                    if key != "total"
-                                ),
-                            )
-                        )
-                    payload = {
-                        "rank": self.rank,
-                        "updates": learner.update_idx,
-                        "training_started": train_started,
-                        "metrics": metrics_log,
-                        "learn_ms": timing.mean_ms("train"),
-                        "learn_pct": learn_pct,
-                        "learner_timing": tuple(learner_items),
-                        "buffer_size": agent.rb.num_stored * agent.num_envs,
-                        "buffer_capacity": agent.rb.buffer_size * agent.num_envs,
-                        # bare RingCursors (IPC transport) carry no size; the
-                        # wrapped GpuIpcTransitionRing lives in this worker.
-                        "ring_fill": [
-                            None if isinstance(ring, RingCursors) else ring.size() for ring in self.all_rings
-                        ],
-                        "weight_version": max((tx.version for tx in weight_txs), default=None),
-                        "checkpoint_path": last_checkpoint_path,
-                    }
-                    # Never block the training loop on a slow panel consumer:
-                    # drop the window's payload if the queue is full (the next
-                    # window's numbers supersede it anyway).
-                    try:
-                        self.learner_data_queue.put_nowait(payload)
-                    except Full:
-                        pass
-                    last_log_time = now
-                    first_payload = False
-                    timing.reset()
-                    phase_keys.clear()
-                    breakdown_keys.clear()
-                    log_schedule.mark_logged(step)
+                    publish_stats(step)
 
                 if is_primary and self.save_interval > 0 and step >= next_save and step > 0:
                     agent.global_step = step
@@ -631,6 +633,9 @@ class LearnerWorker(Worker):
                         except Full:
                             logger.warning("learner data queue full; checkpoint notice for %s dropped", path)
                     next_save += self.save_interval
+
+            # A short or partial last window must reach the parent too.
+            publish_stats(self.control.collector_steps // num_collectors)
 
             if self.num_learners > 1:
                 # All ranks have consumed the identical global step count, so the

@@ -121,13 +121,13 @@ APPO 增加一个小型的显示状态组件，建议放在实现包的 `console
 
 ### 3.2 日志窗口完全独立
 
-APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(metrics)` 统一接收 mapping，标量为单个样本、iterable 为多个样本，不提供单 key 重载或 record_many；只累积、不输出，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。创建时 initial_iteration/initial_env_steps 定义恢复基线；`advance(iterations=1, env_steps=...)` 只累加非负增量，不自动输出。同一轮所有输出共享只读 iteration/env_steps 上下文；异步父进程按真实观测减当前 logger 计数推进，重复 poll 的增量为零。`flush(force=False)` 按内部 iteration 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。后端 `_emit()` 为私有实现，所有标量都通过 record/flush。FastSAC 已聚合 payload 使用默认 last 记录，在已有输出边界 force flush，避免重复聚合和双重节流；live_extra/placeholders 保持为 flush 的本次后端分发选项，不进入窗口。event 默认当前 iteration，也可显式覆盖历史事件 iteration（例如延迟到达的 checkpoint 通知）。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
+APPO 的日志输出经共享 `TrainingLogger`（TensorBoard + live，与 FastSAC 同一入口），TensorBoard 不可用时降级为 live-only。TrainingLogger 直接拥有 host 聚合窗口，创建时通过 `reductions` 定义各 key 的聚合方式，未列出的动态 key 使用 `default_reduction="last"`。`record(metrics)` 统一接收 mapping，标量为单个样本、iterable 为多个样本，不提供单 key 重载或 record_many；只累积、不输出，不重复指定策略；mean 按样本累计 sum/count，last 保留最新值。空样本不产生输出；策略在构造时复制并校验，不随窗口清空而改变。进程日志工具统一位于 `motrix_rl.log.process_logging`。创建时 initial_iteration/initial_env_steps 定义恢复基线；`advance(iterations=1, env_steps=...)` 只累加非负增量，不自动输出。同一轮所有输出共享只读 iteration/env_steps 上下文；异步父进程按真实观测减当前 logger 计数推进，重复 poll 的增量为零。`flush(force=False)` 按内部 iteration 跨阈值判断 interval（非正 interval 沿用每步输出），强制输出由调用方决定，不依赖算法 max_iterations；成功输出后清空窗口，空窗口不重复发送。后端 `_emit()` 为私有实现，所有标量都通过 record/flush。统一执行顺序为完成本轮工作 → record普通观测 → advance → due时补充昂贵窗口观测 → flush → checkpoint事件。TrainingLogger 是父进程日志节拍唯一所有者；due() 无副作用且不要求已有样本，昂贵的设备窗口只在 due 或最终输出时 drain。FastSAC sync 的标量来自边界时才归约的设备/collector窗口，允许先 advance 查询 due 再 record 该边界观测；不为形式顺序增加逐步 GPU→host 同步或空 record。常规 flush 不 force，最终输出才 force。FastSAC 已聚合 payload 按 last 记录，禁止对 worker 窗口均值再平均。系统指标按构造时 live_only_prefixes=("sys/",) 路由，不在 flush 传后端参数；缺失指标不记录，真实 NaN/Inf 保留，取消占位NaN和名单协议。event 默认当前 iteration，也可显式覆盖历史事件 iteration（例如延迟到达的 checkpoint 通知）。close 仅关闭后端，不猜测最终 step，不隐式输出尚未 flush 的样本。
 
 APPO 通过 AppoObservation → AppoMetricsState 一次登记观测，console 与日志读取同一最近100完成回合和最新 learner/env/diagnostics 快照。episode/recent_return_mean、episode/recent_length_mean 是最近回合均值（不足100按实际数，未完成回合不纳入），episode/completed 是本次调用累计完成数；删除旧 Train/mean_* 区间均值语义。train/*、env/*、collector/weight_lag、collector/queue_depth 两端覆盖和命名一致，不再显示侧过滤 learner 白名单。
 
 统一 timing/* 秒值映射定义 rollout、ingest、optimize、weight_publish、update、processing；update 包含 optimize 与 publish 的完整实测范围，processing=ingest+update。日志与显示均求各自输出窗口内均值，console 仅转毫秒并渲染树（processing 的 children 为 ingest/update，update 的 children 为 optimize/publish）。两个窗口不互相清空，窗口边界不同时数值可不同但定义相同。logger 对 latest/recent snapshot 采用 last，只有 timing keys 采用 mean，不对 recent mean 再求均值。最终迭代强制输出。使用 TrainingLogger 的 provider 同步迁移至单一 mapping record/flush 入口，不保留公开即时输出兼容方法。
 
-异步轮询可能跳过 step 的整数倍。通用 `IterationLogSchedule` 从 initial_iteration 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。TrainingLogger 的 host 窗口复用该节拍，只有成功输出后推进；FastSAC 的快照日志复用节拍但不重复聚合旧快照。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
+异步轮询可能跳过 step 的整数倍。通用 `IterationLogSchedule` 从 initial_iteration 后的下一个区间开始，达到或跨过阈值输出一次，再将阈值推进至当前 step 之后；重复观测同一步不补发历史窗口。TrainingLogger 的 host 窗口复用该节拍，只有成功输出后推进；FastSAC 父进程 aggregator 只生成当前观测，不拥有日志 schedule 或 TrainingLogRecord；重复快照按 last 记录，不增量平均。worker 的观测发布节拍独立于父日志节拍，保留初始、首update和最终报告。FastSAC 面板使用共享 RateTracker 和 monotonic 时间，首秒按真实采样跨度计算速率而非人为限制分母为一秒。
 
 系统采样由 `motrix_rl.system_metrics.SystemSampler` 生成 UI 无关的 `SystemStats`；面板和 `motrix_rl.log.system_metrics.system_scalars` 各自映射同一观测，不以 TrainingPanelStats 作为日志输入。保持 provider 的输出范围：FastSAC 的 sys/* 仅发 live，APPO 不自动新增系统指标。
 
@@ -145,7 +145,7 @@ FastSAC sync 的 step 统一为完成采集批次数，env_steps=step*num_envs�
 
 启用 `collect_episode_deltas=True` 后，tracker 独立积累完成回合原始样本，`take_episodes()` 消费一次；snapshot/reset 均不消费此增量。APPO 使用增量构造 chunk sideband，在父进程共享状态维护最近100完成回合；环境 metrics 仍在 chunk 末尾归约一次，避免额外逐步设备同步。默认快照模式不保存无限增长的增量历史。
 
-FastSAC 保留等权 collector 均值、episodes 求和、policy_lag 取最大值的现有策略；policy_lag 位于 diagnostics，不成为 core 的算法专属字段。日志边界将缺失均值转换为 NaN 占位以保留 TensorBoard tags/live placeholders 语义；面板直接接收 None。快照重复读取不得重复累积 episode 或进入增量 mean 日志窗口。
+FastSAC 保留等权 collector 均值、episodes 求和、policy_lag 取最大值的现有策略；policy_lag 位于 diagnostics，不成为 core 的算法专属字段。缺失均值保持 None，日志不输出对应 key；面板显示 n/a，真实非有限值不作为缺失占位处理。快照重复读取不得重复累积 episode 或进入增量 mean 日志窗口。
 
 ### 3.4 统一环境 profiler 采样
 

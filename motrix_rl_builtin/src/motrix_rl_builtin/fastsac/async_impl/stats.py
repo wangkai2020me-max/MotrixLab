@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -18,8 +17,7 @@ from motrix_rl.console import TrainingPanelStats
 from motrix_rl.console.data import RateTracker
 from motrix_rl.console.panel import TimingNode
 from motrix_rl.console.timing import timing_nodes_from_paths
-from motrix_rl.log.schedule import IterationLogSchedule
-from motrix_rl.log.system_metrics import ROLLOUT_MEANS, system_scalars
+from motrix_rl.log.system_metrics import system_scalars
 from motrix_rl.system_metrics import SystemSampler, SystemStats
 from motrix_rl.training_logger import TrainingLogger
 
@@ -55,10 +53,8 @@ def aggregate_collector_stats(per_collector: Mapping[int, CollectorStats | None]
     snapshots = [stats for stats in per_collector.values() if stats is not None]
 
     def mean(values: list[float | None]) -> float | None:
-        present = [value for value in values if value is not None and not math.isnan(value)]
-        return (
-            sum(present) / len(present) if present else (float("nan") if any(v is not None for v in values) else None)
-        )
+        present = [value for value in values if value is not None]
+        return sum(present) / len(present) if present else None
 
     def mean_dicts(values: list[Mapping[str, float]]) -> dict[str, float]:
         keys = dict.fromkeys(key for items in values for key in items)
@@ -164,14 +160,6 @@ class AsyncTrainingStatsSource:
 
 
 @dataclass(frozen=True)
-class TrainingLogRecord:
-    """One logging-window payload produced independently of terminal rendering."""
-
-    values: Mapping[str, float]
-    placeholders: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class AsyncTrainingStats:
     """Normalized training statistics emitted for independent consumers."""
 
@@ -181,16 +169,15 @@ class AsyncTrainingStats:
     env_steps: int
     warmup_done: bool
     updates: int
-    log_record: TrainingLogRecord | None = None
+    scalars: Mapping[str, float]
     checkpoint_notices: tuple[CheckpointNotice, ...] = ()
 
 
 class AsyncTrainingStatsAggregator:
     """Aggregate source payloads into normalized training statistics."""
 
-    def __init__(self, *, learning_starts: int, logging_interval: int) -> None:
+    def __init__(self, *, learning_starts: int) -> None:
         self._learning_starts = learning_starts
-        self._logging_interval = logging_interval
         self._num_envs = 0
         self._num_collectors = 0
         self._num_learners = 0
@@ -200,11 +187,9 @@ class AsyncTrainingStatsAggregator:
         self._panel_anchored = False
         self._step_rate = RateTracker()
         self._update_rate = RateTracker()
-        self._last_log_time = self._panel_start_time
-        self._last_log_step = 0
+        self._last_observed_step: int | None = None
         self._last_updates = 0
         self._last_weight_version = 0
-        self._log_schedule: IterationLogSchedule | None = None
         self._was_warming = learning_starts > 0
 
     def collect(self, source: AsyncTrainingStatsSource) -> AsyncTrainingStats | None:
@@ -215,17 +200,15 @@ class AsyncTrainingStatsAggregator:
         self._num_collectors = source.num_collectors
         self._num_learners = source.num_learners
         self._num_iterations = source.num_iterations
-        if self._log_schedule is None:
-            self._last_log_step = source.resume_step
-            self._log_schedule = IterationLogSchedule(self._logging_interval, initial_iteration=source.resume_step)
+        if self._last_observed_step is None:
+            self._last_observed_step = source.resume_step
             self._was_warming = source.resume_step < self._learning_starts
 
         collector_steps = source.control.collector_steps
         step = collector_steps // self._num_collectors
         now = time.monotonic()
-        if step > self._last_log_step and not self._panel_anchored:
+        if step > self._last_observed_step and not self._panel_anchored:
             self._panel_start_time = now
-            self._last_log_time = now
             self._panel_anchored = True
 
         last_stats = aggregate_collector_stats(source.per_collector_stats)
@@ -310,18 +293,10 @@ class AsyncTrainingStatsAggregator:
         )
         warmup_done = self._was_warming and not warming
         self._was_warming = warming
-        log_record = None
-        if self._log_schedule.due(step):
-            log_record = TrainingLogRecord(
-                values=scalars,
-                placeholders=() if last_stats.episodes else ROLLOUT_MEANS,
-            )
-            self.mark_logged(
-                step=step,
-                now=now,
-                updates=updates,
-                weight_version=primary.get("weight_version") if primary else None,
-            )
+        self._last_observed_step = step
+        self._last_updates = updates
+        if primary is not None and primary.get("weight_version") is not None:
+            self._last_weight_version = primary["weight_version"]
         return AsyncTrainingStats(
             stats=panel_stats,
             system=system,
@@ -329,15 +304,9 @@ class AsyncTrainingStatsAggregator:
             env_steps=collector_steps * (self._num_envs // self._num_collectors),
             warmup_done=warmup_done,
             updates=updates,
-            log_record=log_record,
+            scalars=scalars,
             checkpoint_notices=tuple(checkpoint_notices),
         )
-
-    def mark_logged(self, *, step: int, now: float, updates: int, weight_version: int | None) -> None:
-        self._last_log_time, self._last_log_step, self._last_updates = now, step, updates
-        if weight_version is not None:
-            self._last_weight_version = weight_version
-        self._log_schedule.mark_logged(step)
 
     def _scalars(
         self,
@@ -352,12 +321,11 @@ class AsyncTrainingStatsAggregator:
         learn_ms: float,
         learn_percent: float,
     ) -> dict[str, float]:
-        scalars: dict[str, float] = {
-            "rollout/mean_return": last_stats.mean_return if last_stats.mean_return is not None else float("nan"),
-            "rollout/mean_ep_len": last_stats.mean_episode_length
-            if last_stats.mean_episode_length is not None
-            else float("nan"),
-        }
+        scalars: dict[str, float] = {}
+        if last_stats.mean_return is not None:
+            scalars["rollout/mean_return"] = last_stats.mean_return
+        if last_stats.mean_episode_length is not None:
+            scalars["rollout/mean_ep_len"] = last_stats.mean_episode_length
         if steps_per_second is not None:
             scalars["perf/env_steps_per_s"] = steps_per_second
         updates_per_second = self._update_rate.update(updates, now=now)
@@ -366,7 +334,7 @@ class AsyncTrainingStatsAggregator:
         scalars["async/policy_lag"] = last_stats.policy_lag
         if primary and primary.get("weight_version") is not None:
             scalars["async/weight_publishes_per_iter"] = (primary["weight_version"] - self._last_weight_version) / max(
-                step - self._last_log_step, 1
+                step - self._last_observed_step, 1
             )
         if primary:
             fills = primary.get("ring_fill") or []
@@ -396,8 +364,9 @@ class AsyncTrainingStatsAggregator:
         return scalars
 
 
-def log_training_stats(training_log: TrainingLogger, sample: AsyncTrainingStats) -> None:
+def log_training_stats(training_log: TrainingLogger, sample: AsyncTrainingStats, *, force: bool = False) -> None:
     """Advance parent progress on every poll, independently of scalar log windows."""
+    training_log.record(sample.scalars)
     training_log.advance(
         iterations=sample.step - training_log.iteration,
         env_steps=sample.env_steps - training_log.env_steps,
@@ -406,11 +375,6 @@ def log_training_stats(training_log: TrainingLogger, sample: AsyncTrainingStats)
         training_log.event("checkpoint_saved", iteration=notice["step"], path=notice["path"])
     if sample.warmup_done:
         training_log.event("warmup_done")
-    if sample.log_record is not None:
-        record = sample.log_record
-        training_log.record(record.values)
-        training_log.flush(
-            force=True,
-            live_extra=lambda: system_scalars(sample.system),
-            placeholders=record.placeholders,
-        )
+    if training_log.due() or force:
+        training_log.record(system_scalars(sample.system))
+        training_log.flush(force=force)

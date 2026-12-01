@@ -101,7 +101,7 @@ def test_learner_reports_initial_and_first_update_without_shifting_aligned_windo
         collector_ids=[],
         learner_data_queue=payloads,
     ).run()
-    assert observed_steps == [resume_step, resume_step + 2, resume_step + 5]
+    assert observed_steps == [resume_step, resume_step + 2, resume_step + 5, resume_step + 6]
     first, first_update, aligned = [payloads.get_nowait() for _ in range(3)]
     assert not first["training_started"] and first["learn_ms"] == 0.0
     assert first_update["training_started"] and first_update["metrics"] == {"loss": 1.0}
@@ -114,6 +114,10 @@ def test_learner_reports_initial_and_first_update_without_shifting_aligned_windo
     assert [node.name for node in update.children] == ["actor", "publish"]
     assert [node.duration_ms for node in update.children] == pytest.approx([8.0, 3.0])
     assert aligned["learn_ms"] == pytest.approx(1.0)
+    final = payloads.get_nowait()
+    assert final["training_started"]
+    assert final["updates"] > aligned["updates"]
+    assert final["metrics"] == {"loss": 1.0}
 
 
 @pytest.mark.parametrize("failure_point", ["startup", "collector_close"])

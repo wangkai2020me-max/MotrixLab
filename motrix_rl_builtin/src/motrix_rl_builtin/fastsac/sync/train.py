@@ -16,8 +16,7 @@ from motrix_rl.console import TrainingPanelSession, TrainingPanelStats
 from motrix_rl.console.data import RateTracker
 from motrix_rl.contracts import TrainerBase, TrainerContext
 from motrix_rl.device import resolve_default_device
-from motrix_rl.log.schedule import IterationLogSchedule
-from motrix_rl.log.system_metrics import ROLLOUT_MEANS, system_scalars
+from motrix_rl.log.system_metrics import system_scalars
 from motrix_rl.system_metrics import SystemSampler
 from motrix_rl.training_logger import TrainingLogger
 from motrix_rl_builtin.fastsac.agent import FastSacAgent
@@ -114,6 +113,8 @@ class Trainer(TrainerBase):
         training_log = TrainingLogger(
             run_dir,
             self._context.metrics,
+            interval=self._context.logging.interval,
+            live_only_prefixes=("sys/",),
             initial_iteration=agent.global_step,
             initial_env_steps=agent.global_step * self._context.num_envs,
         )
@@ -154,7 +155,6 @@ class Trainer(TrainerBase):
                 env,
                 training_log,
                 num_iterations=num_iterations,
-                logging_interval=self._context.logging.interval,
                 save_interval=self._context.checkpoint.interval,
                 record_checkpoint=_record_periodic_checkpoint,
             )
@@ -190,7 +190,6 @@ class Trainer(TrainerBase):
         training_log: TrainingLogger,
         *,
         num_iterations: int,
-        logging_interval: int,
         save_interval: int,
         record_checkpoint,
     ) -> None:
@@ -216,7 +215,6 @@ class Trainer(TrainerBase):
         start_time = time.monotonic()
         last_log_step = agent.global_step
         initial_iteration = agent.global_step
-        schedule = IterationLogSchedule(logging_interval, initial_iteration=initial_iteration)
         rate = RateTracker()
         rate.update(initial_iteration, now=start_time)
         # per-iter phase timing accumulators (collector vs learner), reset each log window
@@ -241,8 +239,7 @@ class Trainer(TrainerBase):
                 # ---------------- collector phase: decision + env.step + buffer write + bookkeeping
                 t0 = time.perf_counter()
                 warming = local < cfg.learning_starts
-                if cfg.learning_starts > 0 and local == cfg.learning_starts:
-                    training_log.event("warmup_done")
+                warmup_done = cfg.learning_starts > 0 and local == cfg.learning_starts
                 if warming and not is_resume:
                     actions = torch.empty(agent.num_envs, agent.act_dim, device=device).uniform_(-1.0, 1.0)
                     actions = actions * agent.actor.action_scale + agent.actor.action_bias
@@ -284,7 +281,9 @@ class Trainer(TrainerBase):
                 agent.global_step += 1
                 training_log.advance(env_steps=agent.num_envs)
                 final_step = agent.global_step >= num_iterations
-                if schedule.due(agent.global_step) or final_step:
+                if warmup_done:
+                    training_log.event("warmup_done")
+                if training_log.due() or final_step:
                     now = time.monotonic()
                     iterations_per_second = rate.update(agent.global_step, now=now)
                     sps = iterations_per_second * agent.num_envs if iterations_per_second is not None else None
@@ -293,12 +292,8 @@ class Trainer(TrainerBase):
                     # trainer's payload.
                     metrics_log = agent.window_metrics.stats_and_reset() if not warming else None
                     episode_stats = tracker.snapshot()
-                    mean_ret = episode_stats.mean_return if episode_stats.mean_return is not None else float("nan")
-                    mean_len = (
-                        episode_stats.mean_episode_length
-                        if episode_stats.mean_episode_length is not None
-                        else float("nan")
-                    )
+                    mean_ret = episode_stats.mean_return
+                    mean_len = episode_stats.mean_episode_length
                     term_means = episode_stats.reward_terms
                     # window-mean per-iter phase timings (ms); ratio shows collector/learner balance
                     n_iter_win = max(agent.global_step - last_log_step, 1)
@@ -338,8 +333,6 @@ class Trainer(TrainerBase):
                     )
                     panel.submit(stats, force=final_step)
                     scalars = {
-                        "rollout/mean_return": mean_ret,
-                        "rollout/mean_ep_len": mean_len,
                         "rollout/env_reward": float(rewards.mean()),
                         "perf/collect_ms_per_iter": collect_ms,
                         "perf/learn_ms_per_iter": learn_ms,
@@ -348,16 +341,16 @@ class Trainer(TrainerBase):
                         **{f"reward/{k}": v for k, v in term_means.items()},
                         **{f"train/{k}": v for k, v in (metrics_log or {}).items()},
                     }
+                    if mean_ret is not None:
+                        scalars["rollout/mean_return"] = mean_ret
+                    if mean_len is not None:
+                        scalars["rollout/mean_ep_len"] = mean_len
                     if sps is not None:
                         scalars["perf/env_steps_per_s"] = sps
                     training_log.record(scalars)
-                    training_log.flush(
-                        force=True,
-                        live_extra=lambda: system_scalars(system),
-                        placeholders=() if episode_stats.episodes else ROLLOUT_MEANS,
-                    )
+                    training_log.record(system_scalars(system))
+                    training_log.flush(force=final_step)
                     last_log_step = agent.global_step
-                    schedule.mark_logged(agent.global_step)
                     t_collect, t_learn = 0.0, 0.0
 
                 if save_interval > 0 and self._context.checkpoint_dir is not None and agent.global_step > 0:

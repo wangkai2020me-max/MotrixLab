@@ -12,9 +12,7 @@ from motrix_rl.training_logger import TrainingLogger
 
 def test_canonical_latest_scalars_and_mean_timings_share_recent_episode_snapshot(monkeypatch) -> None:
     emitted = []
-    monkeypatch.setattr(
-        TrainingLogger, "_emit", lambda self, values, *, live_extra=None, placeholders=(): emitted.append(values)
-    )
+    monkeypatch.setattr(TrainingLogger, "_emit", lambda self, values: emitted.append(values))
     log = TrainingLogger("unused", MetricsLogger.disabled(), interval=2, reductions=dict.fromkeys(TIMING_KEYS, "mean"))
     state = AppoMetricsState(initial_iteration=0, initial_env_steps=0)
     for iteration, returns in ((1, list(range(101))), (2, [])):

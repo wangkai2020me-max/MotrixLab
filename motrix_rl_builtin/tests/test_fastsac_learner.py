@@ -141,7 +141,7 @@ def test_learner_timing_payload_preserves_explicit_and_unknown_parent_durations(
         },
     )
 
-    sample = AsyncTrainingStatsAggregator(learning_starts=0, logging_interval=1).collect(source)
+    sample = AsyncTrainingStatsAggregator(learning_starts=0).collect(source)
 
     assert sample is not None
     learner = sample.stats.timings[1]

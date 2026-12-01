@@ -260,6 +260,8 @@ class Trainer(TrainerBase):
         training_log = TrainingLogger(
             self._context.run_dir,
             self._context.metrics,
+            interval=logging_interval,
+            live_only_prefixes=("sys/",),
             initial_iteration=resume_step,
             initial_env_steps=resume_step * num_envs,
         )
@@ -537,7 +539,6 @@ class Trainer(TrainerBase):
                 raise RuntimeError(abort_reason)
             stats_aggregator = AsyncTrainingStatsAggregator(
                 learning_starts=cfg.agent.learning_starts,
-                logging_interval=logging_interval,
             )
             training_log.event("run_started", iteration=resume_step, workers=len(expected))
         except BaseException:
@@ -580,7 +581,7 @@ class Trainer(TrainerBase):
             try:
                 if (sample := stats_aggregator.collect(stats_source)) is not None:
                     session.submit(sample.stats, force=True)
-                    log_training_stats(training_log, sample)
+                    log_training_stats(training_log, sample, force=True)
             except Exception:
                 pass
             try:
@@ -595,6 +596,7 @@ class Trainer(TrainerBase):
                     iterations=collector_steps // num_collectors - training_log.iteration,
                     env_steps=total_env_steps - training_log.env_steps,
                 )
+                training_log.flush(force=True)
                 annotate_run(
                     self._context.run_dir,
                     performance={

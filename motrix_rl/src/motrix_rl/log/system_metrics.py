@@ -9,9 +9,6 @@ from motrix_rl.system_metrics import SystemStats
 
 _GIB = 1024**3
 
-# Rollout means that are a NaN placeholder until the first episode ends.
-ROLLOUT_MEANS = ("rollout/mean_return", "rollout/mean_ep_len")
-
 
 def system_scalars(stats: SystemStats) -> dict[str, float]:
     """The fixed ``sys/*`` keys from a UI-independent host observation.

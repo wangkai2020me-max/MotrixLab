@@ -37,21 +37,15 @@ def tensorboard(monkeypatch):
     return factory, writer
 
 
-def test_scalars_reach_tensorboard_and_live_from_one_call(tmp_path, tensorboard):
+def test_record_flush_routes_by_constructor_policy(tmp_path, tensorboard):
     factory, writer = tensorboard
     live = _Live()
-    log = TrainingLogger(tmp_path, live)
-
+    log = TrainingLogger(tmp_path, live, live_only_prefixes=("sys/",))
+    log.record({"train/qf_loss": 0.5, "sys/cpu_percent": 12.0})
     log.advance(iterations=7, env_steps=56)
-    log.record({"rollout/mean_return": math.nan, "train/qf_loss": 0.5})
-    log.flush(
-        live_extra=lambda: {"sys/cpu_percent": 12.0},
-        placeholders=("rollout/mean_return",),
-    )
-
+    log.flush()
     factory.assert_called_once_with(log_dir=str(tmp_path))
-    tags = [(call.args[0], call.args[2]) for call in writer.add_scalar.call_args_list]
-    assert tags == [("rollout/mean_return", 7), ("train/qf_loss", 7)]  # placeholders still reach TensorBoard
+    writer.add_scalar.assert_called_once_with("train/qf_loss", 0.5, 7)
     assert live.sent == [("scalars", {"train/qf_loss": 0.5, "sys/cpu_percent": 12.0}, 7, 56)]
 
 
@@ -99,7 +93,7 @@ def test_disabled_live_writes_tensorboard_only(tmp_path, tensorboard):
     log = TrainingLogger(tmp_path, MetricsLogger.disabled())
 
     log.record({"a": 1.0})
-    log.flush(force=True, live_extra=Mock(side_effect=AssertionError("sampled for live")))
+    log.flush(force=True)
     log.event("run_started", iteration=0)
 
     writer.add_scalar.assert_called_once_with("a", 1.0, 0)
@@ -236,3 +230,40 @@ def test_progress_baseline_zero_delta_and_historical_events(tmp_path, tensorboar
     with pytest.raises(ValueError, match="nonnegative"):
         log.advance(iterations=-1, env_steps=0)
     assert (log.iteration, log.env_steps) == (103, 1024)
+
+
+def test_due_has_no_output_or_boundary_side_effects(tmp_path, tensorboard):
+    factory, _ = tensorboard
+    log = TrainingLogger(tmp_path, _Live(), interval=3)
+    assert not log.due()
+    log.advance(iterations=5, env_steps=20)
+    assert log.due() and log.due()
+    log.flush()  # empty output must not consume boundary
+    assert log.due()
+    factory.assert_not_called()
+    log.record({"x": 1.0})
+    log.flush()
+    assert not log.due()
+
+
+def test_missing_samples_omitted_but_real_nonfinite_values_preserved(tmp_path, tensorboard):
+    _, writer = tensorboard
+    live = _Live()
+    log = TrainingLogger(tmp_path, live, reductions={"missing": "mean"})
+    log.record({"missing": [], "diverged": math.nan})
+    log.advance(env_steps=4)
+    log.flush()
+    writer.add_scalar.assert_called_once()
+    assert writer.add_scalar.call_args.args[0] == "diverged"
+    assert math.isnan(live.sent[0][1]["diverged"])
+
+
+def test_live_only_output_does_not_open_tensorboard(tmp_path, tensorboard):
+    factory, _ = tensorboard
+    live = _Live()
+    log = TrainingLogger(tmp_path, live, live_only_prefixes=("sys/",))
+    log.record({"sys/cpu_percent": 1.0})
+    log.advance(env_steps=4)
+    log.flush()
+    factory.assert_not_called()
+    assert live.sent[0][1] == {"sys/cpu_percent": 1.0}
