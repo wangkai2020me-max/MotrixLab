@@ -11,11 +11,15 @@ from motrix_env_core.config.scene import FlatTerrainCfg, HFieldTerrainCfg
 from motrix_envs.config.scene import StandardSceneObjsCfg
 from motrix_envs.locomotion.quadruped.cfg import (
     ControlConfig,
+    NoiseConfig,
     QuadrupedSceneCfg,
     QuadrupedWalkEnvCfg,
+    QuadrupedWalkRandomizationCfg,
     QuadrupedWalkTerrainSceneAssetsCfg,
     RewardConfig,
     RewardScales,
+    dr_noise_preset,
+    dr_randomization_preset,
 )
 from motrix_envs.locomotion.quadruped.walk_np import QuadrupedWalkTask
 
@@ -31,6 +35,9 @@ class Go1WalkDirectEnvCfg(QuadrupedWalkEnvCfg):
     render_spacing: float = 0.0
     spawn_xy_range: float = 4.0
     control_config: ControlConfig = ControlConfig(action_scale=0.1, simulate_action_latency=True)
+    # P2 交付：训练默认走 light 档；off / heavy 供 P3 对照实验与消融使用。
+    noise_config: NoiseConfig = dr_noise_preset("light")
+    randomization: QuadrupedWalkRandomizationCfg = dr_randomization_preset("light")
     reward_config: RewardConfig = RewardConfig(
         scales=RewardScales(
             similar_to_default=-0.03,

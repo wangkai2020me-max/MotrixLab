@@ -1,0 +1,23 @@
+# P2/P3 域随机化档位：light（训练默认档）
+# 与 motrix_envs.locomotion.quadruped.cfg.dr_randomization_preset("light") 一一对应。
+name: light
+description: 覆盖真机可观测的传感器噪声与 ±5% 执行器/质量偏差。
+
+randomization:
+  enabled: true
+  # 编码器噪声：真机 AS5047P 12-bit，±0.02 rad 约为 1 LSB 的 25 倍。
+  joint_pos_noise: 0.02
+  joint_vel_noise: 0.05
+  base_lin_vel_noise: [0.05, 0.05, 0.0]
+  base_ang_vel_noise: [0.05, 0.05, 0.05]
+  # 执行器延迟由 ControlConfig.simulate_action_latency（1 个控制周期）单独建模，
+  # 二者互斥（cfg.validate 会拒绝叠加），故此处恒为 [0, 0]。
+  action_delay_steps: [0, 0]
+  kp_scale_range: [0.95, 1.05]
+  damping_scale_range: [0.95, 1.05]
+  sliding_friction_range: [0.5, 0.8]
+  base_mass_scale_range: [0.95, 1.05]
+  base_com_offset_noise: [0.005, 0.005, 0.002]
+
+noise:
+  level: 1.0

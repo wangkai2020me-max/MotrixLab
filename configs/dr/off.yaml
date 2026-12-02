@@ -1,0 +1,20 @@
+# P2/P3 域随机化档位：off（零扰动基线）
+# 与 motrix_envs.locomotion.quadruped.cfg.dr_randomization_preset("off") 一一对应。
+name: off
+description: 零扰动。所有范围退化为单点、观测噪声关闭，作为上限基线。
+
+randomization:
+  enabled: false
+  joint_pos_noise: 0.0
+  joint_vel_noise: 0.0
+  base_lin_vel_noise: [0.0, 0.0, 0.0]
+  base_ang_vel_noise: [0.0, 0.0, 0.0]
+  action_delay_steps: [0, 0]
+  kp_scale_range: [1.0, 1.0]
+  damping_scale_range: [1.0, 1.0]
+  sliding_friction_range: null
+  base_mass_scale_range: [1.0, 1.0]
+  base_com_offset_noise: [0.0, 0.0, 0.0]
+
+noise:
+  level: 0.0
