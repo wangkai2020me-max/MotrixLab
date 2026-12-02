@@ -4,12 +4,14 @@
 """Go1 flat- and rough-terrain walk configuration and environment registration."""
 
 from motrix_robots.unitree import UnitreeGo1Robot
+import numpy as np
 
 from motrix_env_core import registry
 from motrix_env_core.config import configclass
 from motrix_env_core.config.scene import FlatTerrainCfg, HFieldTerrainCfg
 from motrix_envs.config.scene import StandardSceneObjsCfg
 from motrix_envs.locomotion.quadruped.cfg import (
+    Commands,
     ControlConfig,
     NoiseConfig,
     QuadrupedSceneCfg,
@@ -18,6 +20,7 @@ from motrix_envs.locomotion.quadruped.cfg import (
     QuadrupedWalkTerrainSceneAssetsCfg,
     RewardConfig,
     RewardScales,
+    VelocityCommandCfg,
     dr_noise_preset,
     dr_randomization_preset,
 )
@@ -59,6 +62,29 @@ class Go1WalkDirectEnvCfg(QuadrupedWalkEnvCfg):
     )
 
 
+@registry.envcfg("go1-walk-flat-vel")
+@configclass
+class Go1WalkVelDirectEnvCfg(Go1WalkDirectEnvCfg):
+    """Go1 flat walk trained on a *wide* velocity command distribution.
+
+    zh_CN: 与 ``go1-walk-flat`` 的唯一差异是指令分布——基线任务把指令钉死在
+    ``[0.5, 0, 0]``（只能 0.5 m/s 直行），本变体覆盖前后退、横移与转向，
+    用于隔离「训练分布」这一个变量，验证泛化边界的来源。
+
+    两个环境共用同一套机器人、随机化档位与奖励，因此同预算训练后的差异
+    只归因于指令分布。
+    """
+
+    commands: Commands = Commands(
+        velocity=VelocityCommandCfg(
+            lower=np.array([-0.5, -0.4, -0.8], dtype=np.float32),
+            upper=np.array([1.0, 0.4, 0.8], dtype=np.float32),
+            standing_probability=0.1,
+            resampling_seconds_range=(5.0, 10.0),
+        )
+    )
+
+
 @registry.envcfg("go1-walk-rough")
 @configclass
 class Go1WalkRoughDirectEnvCfg(Go1WalkDirectEnvCfg):
@@ -81,4 +107,5 @@ class Go1WalkRoughDirectEnvCfg(Go1WalkDirectEnvCfg):
 
 
 registry.env("go1-walk-flat")(QuadrupedWalkTask)
+registry.env("go1-walk-flat-vel")(QuadrupedWalkTask)
 registry.env("go1-walk-rough")(QuadrupedWalkTask)
