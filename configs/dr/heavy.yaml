@@ -1,0 +1,28 @@
+# P2/P3 域随机化档位：heavy（压力测试档）
+# 与 motrix_envs.locomotion.quadruped.cfg.dr_randomization_preset("heavy") 一一对应。
+name: heavy
+description: 覆盖磨损电机、装配误差、湿滑地面与挂载载荷的最坏情况。
+
+randomization:
+  enabled: true
+  joint_pos_noise: 0.05
+  joint_vel_noise: 0.2
+  base_lin_vel_noise: [0.2, 0.2, 0.0]
+  base_ang_vel_noise: [0.2, 0.2, 0.2]
+  action_delay_steps: [0, 0]
+  # 磨损 / 温升导致的增益漂移 ±20%。
+  kp_scale_range: [0.8, 1.2]
+  damping_scale_range: [0.8, 1.2]
+  # 湿滑 / 打滑地面。
+  sliding_friction_range: [0.3, 1.0]
+  # 挂载载荷 ±15%。
+  base_mass_scale_range: [0.85, 1.15]
+  base_com_offset_noise: [0.02, 0.02, 0.01]
+
+noise:
+  level: 2.0
+  scale_joint_angle: 0.05
+  scale_joint_vel: 1.0
+  scale_gyro: 0.4
+  scale_gravity: 0.1
+  scale_linvel: 0.2

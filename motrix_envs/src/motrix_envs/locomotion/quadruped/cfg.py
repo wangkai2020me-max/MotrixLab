@@ -87,6 +87,9 @@ class NoiseConfig:
 class ControlConfig:
     # action scale: target angle = action_scale * action + default_angle
     action_scale: float = 0.25
+    # 执行器延迟：置 True 时策略输出的动作晚一个控制周期（ctrl_dt = 0.02 s）才下发，
+    # 对应真机「指令下发 → 电机响应」的通信与电流环延迟。P1 验收要求 ≥ 1 个控制周期。
+    # 默认关闭以保持其它四足任务与 Go2 部署 profile 的行为不变；Go1 在 go1.py 中单独开启。
     simulate_action_latency: bool = False
 
 
@@ -153,6 +156,89 @@ class QuadrupedWalkRandomizationCfg:
                 raise ValueError(
                     f"sliding_friction_range must be a finite positive ordered range, got {self.sliding_friction_range}"
                 )
+
+
+# ---------------------------------------------------------------------------
+# 域随机化三档预设（P2 交付物）
+#
+# 三档共用同一套字段，只改取值范围，便于 P3 做「同一 checkpoint × 三档」对照实验，
+# 也便于 P4 直接把某一档落进训练配置。取值依据见各字段行尾注释：
+#   - off   : 干净仿真，作为上限基线（sim-only, 无 sim2real 价值）
+#   - light : 默认训练档。覆盖真机可观测的传感器噪声与 ±5% 执行器/质量偏差
+#   - heavy : 压力测试档。覆盖磨损电机、装配误差、湿滑地面的最坏情况
+# ---------------------------------------------------------------------------
+
+DR_PRESET_NAMES: tuple[str, ...] = ("off", "light", "heavy")
+
+
+def dr_randomization_preset(name: str) -> "QuadrupedWalkRandomizationCfg":
+    """Return the domain-randomization preset called ``name``.
+
+    >>> dr_randomization_preset("off").enabled
+    False
+    """
+
+    if name == "off":
+        # 零扰动：所有范围退化为单点，enabled=False 时 walk_np 不会编译随机化写入。
+        return QuadrupedWalkRandomizationCfg()
+    if name == "light":
+        return QuadrupedWalkRandomizationCfg(
+            enabled=True,
+            # 编码器噪声：真机 AS5047P 12-bit，±0.02 rad 约为 1 LSB 的 25 倍，保守。
+            joint_pos_noise=0.02,
+            joint_vel_noise=0.05,
+            # IMU / 里程计噪声，平地上 z 向不观测故置 0。
+            base_lin_vel_noise=(0.05, 0.05, 0.0),
+            base_ang_vel_noise=(0.05, 0.05, 0.05),
+            # 1 个控制周期的指令延迟（与 ControlConfig.simulate_action_latency 叠加）。
+            action_delay_steps=(0, 0),
+            # 电机批次差异 ±5%。
+            kp_scale_range=(0.95, 1.05),
+            damping_scale_range=(0.95, 1.05),
+            # 地面摩擦系数（橡胶脚垫 vs 木地板 / 瓷砖）。
+            sliding_friction_range=(0.5, 0.8),
+            # 载荷：机身加装传感器 / 电池差异 ±5%。
+            base_mass_scale_range=(0.95, 1.05),
+            base_com_offset_noise=(0.005, 0.005, 0.002),
+        )
+    if name == "heavy":
+        return QuadrupedWalkRandomizationCfg(
+            enabled=True,
+            joint_pos_noise=0.05,
+            joint_vel_noise=0.2,
+            base_lin_vel_noise=(0.2, 0.2, 0.0),
+            base_ang_vel_noise=(0.2, 0.2, 0.2),
+            action_delay_steps=(0, 0),
+            # 磨损 / 温升导致的增益漂移 ±20%。
+            kp_scale_range=(0.8, 1.2),
+            damping_scale_range=(0.8, 1.2),
+            # 湿滑 / 打滑地面。
+            sliding_friction_range=(0.3, 1.0),
+            # 挂载载荷 ±15%。
+            base_mass_scale_range=(0.85, 1.15),
+            base_com_offset_noise=(0.02, 0.02, 0.01),
+        )
+    raise ValueError(f"unknown domain-randomization preset {name!r}; expected one of {DR_PRESET_NAMES}")
+
+
+def dr_noise_preset(name: str) -> "NoiseConfig":
+    """Return the observation-noise preset matching :func:`dr_randomization_preset`."""
+
+    if name == "off":
+        return NoiseConfig(level=0.0)
+    if name == "light":
+        return NoiseConfig(level=1.0)
+    if name == "heavy":
+        # 观测噪声 ×2：模拟低信噪比下的 IMU 与编码器。
+        return NoiseConfig(
+            level=2.0,
+            scale_joint_angle=0.05,
+            scale_joint_vel=1.0,
+            scale_gyro=0.4,
+            scale_gravity=0.1,
+            scale_linvel=0.2,
+        )
+    raise ValueError(f"unknown domain-randomization preset {name!r}; expected one of {DR_PRESET_NAMES}")
 
 
 @configclass
