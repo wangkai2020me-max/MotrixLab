@@ -30,7 +30,7 @@ class Go1WalkDirectEnvCfg(QuadrupedWalkEnvCfg):
 
     render_spacing: float = 0.0
     spawn_xy_range: float = 4.0
-    control_config: ControlConfig = ControlConfig(action_scale=0.1)
+    control_config: ControlConfig = ControlConfig(action_scale=0.1, simulate_action_latency=True)
     reward_config: RewardConfig = RewardConfig(
         scales=RewardScales(
             similar_to_default=-0.03,

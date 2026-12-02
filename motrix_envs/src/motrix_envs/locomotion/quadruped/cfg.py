@@ -87,6 +87,9 @@ class NoiseConfig:
 class ControlConfig:
     # action scale: target angle = action_scale * action + default_angle
     action_scale: float = 0.25
+    # 执行器延迟：置 True 时策略输出的动作晚一个控制周期（ctrl_dt = 0.02 s）才下发，
+    # 对应真机「指令下发 → 电机响应」的通信与电流环延迟。P1 验收要求 ≥ 1 个控制周期。
+    # 默认关闭以保持其它四足任务与 Go2 部署 profile 的行为不变；Go1 在 go1.py 中单独开启。
     simulate_action_latency: bool = False
 
 
