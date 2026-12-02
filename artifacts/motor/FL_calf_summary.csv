@@ -1,0 +1,2 @@
+joint,amplitude_rad,rise_time_s,overshoot_pct,steady_state_error_rad,settling_time_s,peak_torque_nm,torque_limit_nm,saturation_ratio,min_movable_command_rad
+FL_calf,0.2,0.08,12.970113754272482,-0.009994310140609697,nan,10.787508964538574,35.54999923706055,0.0,nan
