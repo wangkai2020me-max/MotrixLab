@@ -20,6 +20,7 @@ dependencies = [
 
 [project.entry-points."motrix_deploy.tasks"]
 "go2_walk/v1" = "motrix_deploy_tasks.tasks.go2_walk:Go2WalkDeployTask"
+"go1_walk/v1" = "motrix_deploy_tasks.tasks.go1_walk:Go1WalkDeployTask"
 "g1_wbt/v1" = "motrix_deploy_tasks.tasks.g1_wbt:G1WbtDeployTask"
 
 [project.entry-points."motrix_deploy.envs"]

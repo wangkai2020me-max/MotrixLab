@@ -1,0 +1,26 @@
+# @package _global_
+# Go1 flat-ground sim2sim 部署配置（照 go2-walk-flat 改写）。
+defaults:
+  - /runtime: sim
+  - _self_
+
+runtime:
+  backend: mujoco
+  sensor_bindings:
+    base_angular_velocity: gyro
+    base_linear_acceleration: accelerometer
+    base_linear_velocity: global_linvel
+  deploy_env_id: flat
+  robot_id: go1
+  # go1.xml 的 trunk 根高 0.4 m；训练时基座出生高度 0.3 m，故偏移 -0.1。
+  robot_translation: [0.0, 0.0, -0.1]
+  robot_rotation: [0.0, 0.0, 0.0, 1.0]
+  physics:
+    dt: 0.002
+    solver_iterations: 100
+
+command:
+  source: constant
+  # go1-walk-flat 的 VelocityCommandCfg 把指令固定为 0.5 m/s 直行
+  # （lower == upper == [0.5, 0, 0]），部署指令必须落在该artifact允许范围内。
+  velocity: [0.5, 0.0, 0.0]
