@@ -1,0 +1,4 @@
+preset,episodes,success_rate,fall_rate,tracking_error_mean,tracking_error_std,torque_saturation_mean,torque_saturation_std
+off,16,0.75,0.0,0.18364,0.09597,0.00081,0.00032
+light,16,0.9375,0.0,0.16772,0.03616,0.00079,0.00038
+heavy,16,0.1875,0.0,0.32278,0.05471,0.0007,0.0001
